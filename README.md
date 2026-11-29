@@ -4,7 +4,7 @@
   <p>An object-detection and image-caption dataset tool.</p>
   <p><em>Powered by Multimodal LLMs (OpenAI, Gemini, Claude, Ollama, OpenRouter, vLLM) &amp; <a href="https://moondream.ai/">Moondream VLM</a></em></p>
   <p>
-    <a href="https://pypi.org/project/moonlabel/"><img src="https://img.shields.io/pypi/v/moonlabel?logo=pypi&amp;label=pypi" alt="PyPI version"></a>
+    <a href="https://pypi.org/project/moonlabel/"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fpypi.org%2Fpypi%2Fmoonlabel%2Fjson&amp;query=%24.info.version&amp;logo=pypi&amp;label=pypi" alt="PyPI version"></a>
     <a href="https://pepy.tech/projects/moonlabel"><img src="https://static.pepy.tech/personalized-badge/moonlabel?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads"></a>
   </p>
 </div>
