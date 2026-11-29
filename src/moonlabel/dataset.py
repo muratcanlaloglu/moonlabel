@@ -52,8 +52,7 @@ def create_dataset(
     - provider: Inference provider ("moondream", "openai", "gemini", "anthropic",
       "ollama", "openrouter", or "openai-compatible"). Defaults to "moondream" when
       neither `provider`, `model`, nor `base_url` is provided.
-    - model: Model name for the multimodal LLM (e.g. "gpt-4o-mini", "gemini-2.5-flash",
-      "claude-sonnet-4-20250514", "qwen2.5vl").
+    - model: Model id served by the selected provider API.
     - base_url: Custom base URL for OpenAI-compatible, Ollama, or proxied endpoints.
     - backend: Optional pre-configured `VisionBackend` instance (overrides provider/model/api_key).
     - caption_prompt: Optional custom prompt for caption generation.

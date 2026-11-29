@@ -1010,7 +1010,7 @@ class MultimodalInference(VisionBackend):
     """Unified inference client supporting Moondream and Multimodal LLMs.
 
     Example:
-        client = MultimodalInference(provider="gemini", model="gemini-2.5-flash", api_key="...")
+        client = MultimodalInference(provider="gemini", model="MODEL_ID", api_key="...")
         image, detections = client.detect("photo.jpg", ["person", "car"])
         image, caption = client.caption("photo.jpg", length="normal")
     """

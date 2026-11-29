@@ -185,23 +185,9 @@ export default function Settings() {
                     type="text"
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
-                    placeholder={preset.modelPlaceholder || 'Enter model name'}
+                    placeholder={preset.modelPlaceholder || 'Model id'}
                     className="w-full px-3 py-2 bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:border-blue-400 text-gray-900 dark:text-white"
                   />
-                  {preset.suggestedModels && preset.suggestedModels.length > 0 && (
-                    <div className="flex flex-wrap gap-2 mt-2">
-                      {preset.suggestedModels.map((suggested) => (
-                        <button
-                          key={suggested}
-                          type="button"
-                          onClick={() => setModel(suggested)}
-                          className="text-xs px-2 py-1 rounded bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 border border-gray-300 dark:border-gray-600"
-                        >
-                          {suggested}
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -293,22 +279,14 @@ export default function Settings() {
                 <h3 className="font-semibold mb-2">Multimodal LLMs</h3>
                 <ul className="text-sm text-gray-700 dark:text-gray-300 space-y-1.5 ml-4">
                   <li>
-                    • <strong>Google Gemini</strong> — Uses Gemini&apos;s native 0–1000 <code>box_2d</code> grounding
-                    (e.g. <code>gemini-2.5-flash</code>, <code>gemini-2.5-pro</code>).
+                    • <strong>OpenAI, Google Gemini, Anthropic</strong> — Use the provider API and enter the model id it serves.
                   </li>
                   <li>
-                    • <strong>OpenAI</strong> — GPT-4o / GPT-4.1 vision models with structured JSON outputs.
+                    • <strong>Ollama</strong> — Local OpenAI-compatible API. Enter the model id available on that server.
                   </li>
                   <li>
-                    • <strong>Anthropic Claude</strong> — Claude Sonnet / Haiku vision via the Messages API.
-                  </li>
-                  <li>
-                    • <strong>Ollama</strong> — Run local multimodal models (<code>qwen2.5vl</code>,{' '}
-                    <code>llama3.2-vision</code>, <code>gemma3</code>) completely offline.
-                  </li>
-                  <li>
-                    • <strong>OpenRouter &amp; OpenAI-Compatible</strong> — Connect to OpenRouter, vLLM, LM Studio,
-                    Groq, Together, or any OpenAI-compatible vision endpoint.
+                    • <strong>OpenRouter &amp; OpenAI-Compatible</strong> — OpenRouter, vLLM, LM Studio, Groq, Together,
+                    or any OpenAI-compatible vision endpoint.
                   </li>
                 </ul>
               </div>
@@ -323,7 +301,7 @@ export default function Settings() {
                     • <strong>Station</strong> — Native on-device inference at <code>http://localhost:2020/v1</code>.
                   </li>
                   <li>
-                    • <strong>Local (Hugging Face)</strong> — Offline <code>vikhyatk/moondream2</code> with CUDA / MPS / CPU support.
+                    • <strong>Local (Hugging Face)</strong> — Offline Moondream weights with CUDA / MPS / CPU support.
                   </li>
                 </ul>
               </div>
