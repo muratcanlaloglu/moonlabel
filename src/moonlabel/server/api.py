@@ -10,12 +10,39 @@ from typing import List, Optional
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
-
-from ..infer import MoonDreamInference
 from PIL import Image
+
+from ..backends import PROVIDER_DEFAULTS, VisionBackend, create_backend
 
 
 app = FastAPI()
+
+
+def _build_backend(
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    station_endpoint: Optional[str] = None,
+) -> VisionBackend:
+    try:
+        return create_backend(
+            provider=provider or None,
+            model=model or None,
+            api_key=api_key or None,
+            base_url=base_url or None,
+            station_endpoint=station_endpoint or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/providers")
+async def list_providers():
+    return {"providers": PROVIDER_DEFAULTS}
 
 
 @app.post("/api/caption")
@@ -24,18 +51,34 @@ async def caption(
     api_key: Optional[str] = Form(None),
     station_endpoint: Optional[str] = Form(None),
     caption_length: Optional[str] = Form("short"),
+    provider: Optional[str] = Form(None),
+    model: Optional[str] = Form(None),
+    base_url: Optional[str] = Form(None),
+    caption_prompt: Optional[str] = Form(None),
 ):
     try:
-        suffix = Path(image.filename).suffix or ".jpg"
+        suffix = Path(image.filename or "image.jpg").suffix or ".jpg"
         with NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(await image.read())
             tmp_path = Path(tmp.name)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to read image file: {exc}")
 
+    infer = _build_backend(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        station_endpoint=station_endpoint,
+    )
     try:
-        infer = MoonDreamInference(api_key=api_key, station_endpoint=station_endpoint)
-        _, cap = infer.caption(str(tmp_path), length=caption_length or "short")
+        _, cap = infer.caption(
+            str(tmp_path),
+            length=caption_length or "short",
+            prompt=caption_prompt or None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Caption inference failed: {exc}")
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -44,24 +87,65 @@ async def caption(
 
     return {"caption": cap}
 
+
 @app.post("/api/detect")
 async def detect(
     image: UploadFile = File(...),
     objects: List[str] = Form(...),
     api_key: Optional[str] = Form(None),
     station_endpoint: Optional[str] = Form(None),
+    provider: Optional[str] = Form(None),
+    model: Optional[str] = Form(None),
+    base_url: Optional[str] = Form(None),
+    detect_prompt: Optional[str] = Form(None),
 ):
     try:
-        suffix = Path(image.filename).suffix or ".jpg"
+        suffix = Path(image.filename or "image.jpg").suffix or ".jpg"
         with NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(await image.read())
             tmp_path = Path(tmp.name)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to read image file: {exc}")
 
+    object_list: List[str] = []
+    for entry in objects:
+        for part in entry.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                object_list.append(cleaned)
+    if not object_list:
+        object_list = ["object"]
+
+    detector = _build_backend(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        station_endpoint=station_endpoint,
+    )
+
+    detections = []
     try:
-        detector = MoonDreamInference(api_key=api_key, station_endpoint=station_endpoint)
-        image_pil, detections = detector.detect(str(tmp_path), ",".join(objects))
+        if detector.supports_multi_object_detect:
+            _, detections = detector.detect(
+                str(tmp_path),
+                object_list,
+                prompt=detect_prompt or None,
+            )
+        else:
+            for obj in object_list:
+                _, dets_raw = detector.detect(
+                    str(tmp_path),
+                    obj,
+                    prompt=detect_prompt or None,
+                )
+                for det in dets_raw:
+                    item = dict(det)
+                    if not item.get("label"):
+                        item["label"] = obj
+                    detections.append(item)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Detection inference failed: {exc}")
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -70,22 +154,24 @@ async def detect(
 
     yolo = []
     for det in detections:
-        x_min = det["x_min"]
-        y_min = det["y_min"]
-        x_max = det["x_max"]
-        y_max = det["y_max"]
+        x_min = float(det["x_min"])
+        y_min = float(det["y_min"])
+        x_max = float(det["x_max"])
+        y_max = float(det["y_max"])
         x_c = (x_min + x_max) / 2.0
         y_c = (y_min + y_max) / 2.0
         bw = x_max - x_min
         bh = y_max - y_min
-        label = det.get("label") or (objects[0] if len(objects) == 1 else "object")
-        yolo.append({
-            "label": label,
-            "x_center": x_c,
-            "y_center": y_c,
-            "width": bw,
-            "height": bh,
-        })
+        label = det.get("label") or (object_list[0] if len(object_list) == 1 else "object")
+        yolo.append(
+            {
+                "label": label,
+                "x_center": x_c,
+                "y_center": y_c,
+                "width": bw,
+                "height": bh,
+            }
+        )
 
     return {"detections": yolo}
 
@@ -95,10 +181,15 @@ async def export_dataset(
     export_format: str = Form(...),  # 'yolo' | 'voc' | 'coco' | 'caption'
     annotations: str | None = Form(None),  # JSON: { filename: [...]} (ignored for caption)
     classes: str | None = Form(None),  # JSON: ["class1", ...] (ignored for caption)
+    captions: str | None = Form(None),  # Optional pre-generated JSON: { filename: "caption" }
     images: list[UploadFile] = File(...),
     api_key: Optional[str] = Form(None),
     station_endpoint: Optional[str] = Form(None),
     caption_length: Optional[str] = Form("short"),
+    provider: Optional[str] = Form(None),
+    model: Optional[str] = Form(None),
+    base_url: Optional[str] = Form(None),
+    caption_prompt: Optional[str] = Form(None),
 ):
     # Validate format
     if export_format not in {"yolo", "voc", "coco", "caption"}:
@@ -114,6 +205,15 @@ async def export_dataset(
             raise HTTPException(status_code=400, detail=f"Invalid annotations JSON: {exc}")
     else:
         ann_map = {}
+
+    precomputed_captions: dict[str, str] = {}
+    if export_format == "caption" and captions:
+        try:
+            parsed_caps = json.loads(captions)
+            if isinstance(parsed_caps, dict):
+                precomputed_captions = {str(k): str(v) for k, v in parsed_caps.items()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid captions JSON: {exc}")
 
     if export_format != "caption":
         if classes:
@@ -143,13 +243,14 @@ async def export_dataset(
     image_blobs: dict[str, bytes] = {}
     image_sizes: dict[str, tuple[int, int]] = {}
     for up in images:
+        fname = up.filename or "image.jpg"
         content = await up.read()
-        image_blobs[up.filename] = content
+        image_blobs[fname] = content
         try:
             with Image.open(io.BytesIO(content)) as im:
-                image_sizes[up.filename] = (im.width, im.height)
+                image_sizes[fname] = (im.width, im.height)
         except Exception:
-            image_sizes[up.filename] = (0, 0)
+            image_sizes[fname] = (0, 0)
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -195,7 +296,7 @@ async def export_dataset(
                 w, h = image_sizes.get(name, (0, 0))
                 depth = 3
                 parts = [
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                    '<?xml version="1.0" encoding="utf-8"?>',
                     "<annotation>",
                     "<folder>annotations</folder>",
                     f"<filename>{name}</filename>",
@@ -264,14 +365,16 @@ async def export_dataset(
                             if bw <= 0 or bh <= 0:
                                 continue
                             cat_id = label_to_index.get(str(det.get("label", "object")), 0) + 1
-                            annotations_json.append({
-                                "id": next_ann_id,
-                                "image_id": img_id,
-                                "category_id": cat_id,
-                                "bbox": [bx, by, bw, bh],
-                                "area": float(bw * bh),
-                                "iscrowd": 0,
-                            })
+                            annotations_json.append(
+                                {
+                                    "id": next_ann_id,
+                                    "image_id": img_id,
+                                    "category_id": cat_id,
+                                    "bbox": [bx, by, bw, bh],
+                                    "area": float(bw * bh),
+                                    "iscrowd": 0,
+                                }
+                            )
                             next_ann_id += 1
                         except Exception:
                             continue
@@ -280,23 +383,38 @@ async def export_dataset(
             instances = {"images": images_json, "annotations": annotations_json, "categories": categories}
             zf.writestr("annotations/instances.json", json.dumps(instances, indent=2))
         else:  # caption
-            # Generate captions with inference backend
-            from ..infer import MoonDreamInference
-            captions: list[str] = []
             entries: list[str] = []
-            infer = MoonDreamInference(api_key=api_key, station_endpoint=station_endpoint)
+            need_inference = any(name not in precomputed_captions for name in image_blobs)
+            infer = (
+                _build_backend(
+                    provider=provider,
+                    model=model,
+                    api_key=api_key,
+                    base_url=base_url,
+                    station_endpoint=station_endpoint,
+                )
+                if need_inference
+                else None
+            )
             for name, blob in image_blobs.items():
-                # Write to a temp file to reuse existing interface
-                try:
-                    with NamedTemporaryFile(delete=False, suffix=Path(name).suffix or ".jpg") as tmp:
-                        tmp.write(blob)
-                        tmp_path = Path(tmp.name)
+                if name in precomputed_captions:
+                    cap = precomputed_captions[name]
+                else:
+                    assert infer is not None
                     try:
-                        _, cap = infer.caption(str(tmp_path), length=caption_length or "short")
-                    finally:
-                        tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    cap = ""
+                        with NamedTemporaryFile(delete=False, suffix=Path(name).suffix or ".jpg") as tmp:
+                            tmp.write(blob)
+                            tmp_path = Path(tmp.name)
+                        try:
+                            _, cap = infer.caption(
+                                str(tmp_path),
+                                length=caption_length or "short",
+                                prompt=caption_prompt or None,
+                            )
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        cap = ""
                 entry = json.dumps({"image": name, "caption": cap}, ensure_ascii=False)
                 entries.append(entry)
             zf.writestr("annotations/captions.jsonl", "\n".join(entries))
@@ -316,6 +434,7 @@ async def export_dataset(
 _pkg_static = resource_files("moonlabel.server").joinpath("static")
 _fallback_dist = (Path(__file__).resolve().parents[3] / "ui" / "dist").resolve()
 
+
 def _select_static_root() -> Path | None:
     # Prefer packaged static if it contains an index.html
     if _pkg_static.is_dir():
@@ -326,6 +445,7 @@ def _select_static_root() -> Path | None:
     if _fallback_dist.is_dir() and (_fallback_dist / "index.html").exists():
         return _fallback_dist
     return None
+
 
 _static_root = _select_static_root()
 

@@ -23,3 +23,13 @@ class Detection:
 # Supported export formats for dataset creation
 ExportFormat = Literal["yolo", "coco", "voc", "caption"]
 
+# Supported inference providers
+ProviderName = Literal[
+    "moondream",
+    "openai",
+    "anthropic",
+    "gemini",
+    "ollama",
+    "openrouter",
+    "openai-compatible",
+]

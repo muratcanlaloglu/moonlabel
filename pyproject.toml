@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moonlabel"
-version = "0.1.5"
-description = "Create object-detection datasets (YOLO) using Moondream"
+version = "0.2.0"
+description = "Create object-detection (YOLO, COCO, VOC) and image-caption datasets using Multimodal LLMs and Moondream"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"

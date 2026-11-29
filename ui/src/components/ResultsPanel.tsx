@@ -1,5 +1,6 @@
 import { saveAs } from 'file-saver';
 import { useState, useEffect, useCallback } from 'react';
+import { appendBackendFormData, loadBackendConfig } from '../utils/backendConfig';
 
 interface Detection {
   label: string
@@ -89,8 +90,6 @@ export default function ResultsPanel({ results }: ResultsPanelProps) {
     setSelectedImageIndex(prev => prev === null ? null : prev < results.length - 1 ? prev + 1 : 0);
   };
 
-  // Copy-to-clipboard removed per request
-
   const downloadDataset = async () => {
     try {
       const form = new FormData();
@@ -98,12 +97,7 @@ export default function ResultsPanel({ results }: ResultsPanelProps) {
 
       if (exportFormat === 'caption') {
         form.append('caption_length', captionLength);
-        // Pass backend settings if present
-        const apiKey = localStorage.getItem('moondream_api_key') || '';
-        const stationEndpoint = localStorage.getItem('moondream_station_endpoint') || '';
-        if (apiKey) form.append('api_key', apiKey);
-        if (stationEndpoint) form.append('station_endpoint', stationEndpoint);
-        // annotations/classes ignored for caption, but provide empty to be safe
+        appendBackendFormData(form, loadBackendConfig());
         form.append('annotations', JSON.stringify({}));
       } else {
         type YoloAnn = { label: string; x_center: number; y_center: number; width: number; height: number };
@@ -128,7 +122,6 @@ export default function ResultsPanel({ results }: ResultsPanelProps) {
       const blob = await res.blob();
       saveAs(blob, 'dataset.zip');
     } catch (err) {
-      // Log to help debugging and satisfy no-unused-vars
       // eslint-disable-next-line no-console
       console.error(err);
       alert('Export failed. Please try again.');
@@ -164,7 +157,7 @@ export default function ResultsPanel({ results }: ResultsPanelProps) {
                     title="Caption length"
                   >
                     <option value="short">Short</option>
-                    <option value="normal">normal</option>
+                    <option value="normal">Normal</option>
                     <option value="long">Long</option>
                   </select>
                 )}
@@ -329,4 +322,4 @@ export default function ResultsPanel({ results }: ResultsPanelProps) {
       )}
     </div>
   );
-} 
+}
