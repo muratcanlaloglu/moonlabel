@@ -19,7 +19,7 @@ MoonLabel is both a Python library and a lightweight web UI to generate object-d
 2. Or launch the UI, switch between Detection/Caption, and export with one click.
 
 Supported backends:
-- **Multimodal LLMs** (zero extra dependencies): **OpenAI** (GPT-4o / GPT-4.1), **Google Gemini** (native `box_2d` 0–1000 grounding), **Anthropic Claude**, **Ollama** (local VLMs like `qwen2.5vl`, `llama3.2-vision`, `gemma3`), **OpenRouter**, and any **OpenAI-compatible** endpoint (vLLM, LM Studio, Groq, Together, etc.).
+- **Multimodal LLMs** (zero extra dependencies): the **OpenAI**, **Google Gemini**, and **Anthropic** APIs, plus **Ollama**, **OpenRouter**, and any **OpenAI-compatible** endpoint (vLLM, LM Studio, Groq, Together, and similar). You pass the model id that API serves; MoonLabel does not pin a model.
 - **Moondream VLM**: Moondream Cloud, Moondream Station, or fully local (Hugging Face).
 - **Custom backends**: Implement `VisionBackend` to plug in any custom vision model.
 
@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/a2dfc6b6-c83d-4296-986b-ac221e10fc3b
 
 ## Features
 
-* 🤖 **Multimodal LLM support** — OpenAI, Google Gemini, Anthropic Claude, Ollama, OpenRouter, and any OpenAI-compatible vision API.
+* 🤖 **Multimodal LLM support** — OpenAI, Google Gemini, and Anthropic APIs, plus Ollama, OpenRouter, and any OpenAI-compatible vision API.
 * 📦 **Library + UI** — `moonlabel` package with an optional web UI.
 * 🌐 **FastAPI server** — Served by a single `moonlabel-ui` command.
 * ⚛️ **Modern frontend** — React, TypeScript, TailwindCSS, Vite.
@@ -80,45 +80,18 @@ In the Home page:
 
 ### Using Multimodal LLMs
 
-API keys can be passed via `api_key=...` or read automatically from environment variables (`OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`).
+Pass `provider` for the API you are calling and `model` as the id that API serves. MoonLabel does not bundle or recommend a model. API keys can be passed via `api_key=...` or read from `OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`.
 
 ```python
 from moonlabel import create_dataset
 
-# Google Gemini (uses native 0-1000 box_2d grounding)
+# OpenAI, Gemini, or Anthropic API
 create_dataset(
     "/path/to/images",
     objects=["person", "car"],
-    provider="gemini",
-    model="gemini-2.5-flash",
-    api_key="YOUR_GEMINI_API_KEY",  # or GEMINI_API_KEY env var
-)
-
-# OpenAI (GPT-4o / GPT-4o-mini / GPT-4.1)
-create_dataset(
-    "/path/to/images",
-    objects=["person", "dog"],
-    provider="openai",
-    model="gpt-4o-mini",
-    api_key="YOUR_OPENAI_API_KEY",  # or OPENAI_API_KEY env var
-)
-
-# Anthropic Claude
-create_dataset(
-    "/path/to/images",
-    objects=["bicycle", "helmet"],
-    provider="anthropic",
-    model="claude-sonnet-4-20250514",
-    api_key="YOUR_ANTHROPIC_API_KEY",  # or ANTHROPIC_API_KEY env var
-)
-
-# Ollama (local multimodal LLMs: qwen2.5vl, llama3.2-vision, gemma3, llava, ...)
-create_dataset(
-    "/path/to/images",
-    objects=["laptop", "cup"],
-    provider="ollama",
-    model="qwen2.5vl",
-    base_url="http://localhost:11434/v1",  # default
+    provider="openai",  # "gemini" or "anthropic"
+    model="MODEL_ID",
+    api_key="YOUR_API_KEY",
 )
 
 # OpenRouter
@@ -126,17 +99,17 @@ create_dataset(
     "/path/to/images",
     objects=["car", "traffic light"],
     provider="openrouter",
-    model="qwen/qwen2.5-vl-72b-instruct",
-    api_key="YOUR_OPENROUTER_API_KEY",  # or OPENROUTER_API_KEY env var
+    model="MODEL_ID",
+    api_key="YOUR_API_KEY",
 )
 
-# Any OpenAI-compatible server (vLLM, LM Studio, Groq, Together, etc.)
+# Ollama, or any OpenAI-compatible server (vLLM, LM Studio, Groq, Together, ...)
 create_dataset(
     "/path/to/images",
-    objects=["person"],
-    provider="openai-compatible",
-    model="Qwen/Qwen2.5-VL-7B-Instruct",
-    base_url="http://localhost:8000/v1",
+    objects=["laptop", "cup"],
+    provider="ollama",  # or "openai-compatible"
+    model="MODEL_ID",
+    base_url="http://localhost:11434/v1",
 )
 ```
 
@@ -194,7 +167,7 @@ You can also run inference directly on single images or implement a custom `Visi
 ```python
 from moonlabel import MultimodalInference, VisionBackend, create_dataset
 
-client = MultimodalInference(provider="gemini", model="gemini-2.5-flash")
+client = MultimodalInference(provider="gemini", model="MODEL_ID")
 image, detections = client.detect("photo.jpg", ["person", "car"])
 image, caption = client.caption("photo.jpg", length="normal")
 
@@ -211,7 +184,7 @@ The backend can connect to a running [Moondream Station](https://moondream.ai/st
 
 ## Local Mode (Hugging Face)
 
-The backend can run fully offline using the open-source [vikhyatk/moondream2](https://huggingface.co/vikhyatk/moondream2) checkpoint.
+The backend can run fully offline using the open-source [Moondream checkpoint on Hugging Face](https://huggingface.co/vikhyatk/moondream2).
 
 1. `pip install "moonlabel[local]"`
 2. In the UI, select **Moondream Local (HF)** (no API key required).
@@ -265,7 +238,7 @@ moonlabel/
 
 Below are planned enhancements and upcoming features. Contributions welcome!
 
-- [x] **Multimodal LLM support** – OpenAI, Google Gemini, Anthropic Claude, Ollama, OpenRouter, and OpenAI-compatible APIs.
+- [x] **Multimodal LLM support** – OpenAI, Google Gemini, and Anthropic APIs, plus Ollama, OpenRouter, and OpenAI-compatible endpoints.
 - [x] **Local Hugging Face model support** – Offline inference with optional GPU acceleration.
 - [x] **Moondream Station integration** – Native Mac/Linux app support for on-device inference.
 - [x] **Batch uploads** – Label multiple images in one go, with progress tracking.
