@@ -25,8 +25,9 @@ Supported backends:
 
 ## Demo
 
-
-https://github.com/user-attachments/assets/a2dfc6b6-c83d-4296-986b-ac221e10fc3b
+<div align="center">
+  <img src="https://raw.githubusercontent.com/muratcanlaloglu/moonlabel/main/ui/src/assets/demo.webp" alt="MoonLabel UI Demo" width="100%" />
+</div>
 
 
 ---
