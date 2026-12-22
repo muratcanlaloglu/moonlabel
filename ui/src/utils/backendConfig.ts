@@ -1,3 +1,5 @@
+import type { EnvKeyMap } from '../types'
+
 export type BackendMode =
   | 'cloud'
   | 'station'
@@ -21,6 +23,7 @@ export interface ProviderPreset {
   mode: BackendMode
   provider: string
   label: string
+  shortLabel: string
   group: 'moondream' | 'llm'
   defaultModel: string
   defaultBaseUrl: string
@@ -29,13 +32,17 @@ export interface ProviderPreset {
   supportsModel: boolean
   apiKeyPlaceholder?: string
   modelPlaceholder?: string
+  description: string
 }
+
+export const DEFAULT_STATION_ENDPOINT = 'http://localhost:2020/v1'
 
 export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
   cloud: {
     mode: 'cloud',
     provider: 'moondream',
     label: 'Moondream Cloud',
+    shortLabel: 'Moondream Cloud',
     group: 'moondream',
     defaultModel: '',
     defaultBaseUrl: '',
@@ -43,33 +50,39 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: false,
     supportsModel: false,
     apiKeyPlaceholder: 'Enter your Moondream API key',
+    description: 'Hosted Moondream Vision API at moondream.ai.',
   },
   station: {
     mode: 'station',
     provider: 'moondream',
     label: 'Moondream Station',
+    shortLabel: 'Station',
     group: 'moondream',
     defaultModel: '',
-    defaultBaseUrl: 'http://localhost:2020/v1',
+    defaultBaseUrl: DEFAULT_STATION_ENDPOINT,
     requiresApiKey: false,
     supportsBaseUrl: false,
     supportsModel: false,
+    description: 'Native on-device inference via Moondream Station.',
   },
   local: {
     mode: 'local',
     provider: 'moondream',
     label: 'Moondream Local (HF)',
+    shortLabel: 'Local HF',
     group: 'moondream',
     defaultModel: 'vikhyatk/moondream2',
     defaultBaseUrl: '',
     requiresApiKey: false,
     supportsBaseUrl: false,
     supportsModel: false,
+    description: 'Fully offline Hugging Face weights (CUDA / MPS / CPU).',
   },
   openai: {
     mode: 'openai',
     provider: 'openai',
     label: 'OpenAI',
+    shortLabel: 'OpenAI',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'https://api.openai.com/v1',
@@ -77,12 +90,14 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: true,
     supportsModel: true,
     apiKeyPlaceholder: 'sk-...',
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter OpenAI model id',
+    description: 'OpenAI vision API (single-pass multi-class detection).',
   },
   gemini: {
     mode: 'gemini',
     provider: 'gemini',
     label: 'Google Gemini',
+    shortLabel: 'Gemini',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
@@ -90,12 +105,14 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: true,
     supportsModel: true,
     apiKeyPlaceholder: 'AIza...',
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter Gemini model id',
+    description: 'Google Gemini API with structured bounding boxes.',
   },
   anthropic: {
     mode: 'anthropic',
     provider: 'anthropic',
     label: 'Anthropic Claude',
+    shortLabel: 'Claude',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'https://api.anthropic.com/v1',
@@ -103,24 +120,28 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: true,
     supportsModel: true,
     apiKeyPlaceholder: 'sk-ant-...',
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter Anthropic model id',
+    description: 'Anthropic Messages API with vision support.',
   },
   ollama: {
     mode: 'ollama',
     provider: 'ollama',
     label: 'Ollama (Local VLM)',
+    shortLabel: 'Ollama',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'http://localhost:11434/v1',
     requiresApiKey: false,
     supportsBaseUrl: true,
     supportsModel: true,
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter Ollama model id',
+    description: 'Local Ollama OpenAI-compatible vision endpoint.',
   },
   openrouter: {
     mode: 'openrouter',
     provider: 'openrouter',
     label: 'OpenRouter',
+    shortLabel: 'OpenRouter',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
@@ -128,12 +149,14 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: true,
     supportsModel: true,
     apiKeyPlaceholder: 'sk-or-...',
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter OpenRouter model id',
+    description: 'Unified OpenRouter API across vision models.',
   },
   'openai-compatible': {
     mode: 'openai-compatible',
     provider: 'openai-compatible',
     label: 'OpenAI-Compatible',
+    shortLabel: 'OpenAI-Compat',
     group: 'llm',
     defaultModel: '',
     defaultBaseUrl: 'http://localhost:8000/v1',
@@ -141,7 +164,8 @@ export const PROVIDER_PRESETS: Record<BackendMode, ProviderPreset> = {
     supportsBaseUrl: true,
     supportsModel: true,
     apiKeyPlaceholder: 'Optional API key',
-    modelPlaceholder: 'Model id',
+    modelPlaceholder: 'Enter served model id',
+    description: 'vLLM, LM Studio, Groq, Together, or any custom endpoint.',
   },
 }
 
@@ -163,17 +187,18 @@ function readProviderStore(): StoredPerProvider {
 
 export function loadBackendConfig(modeOverride?: BackendMode): BackendConfig {
   const savedMode = (localStorage.getItem('moondream_mode') || 'cloud') as BackendMode
-  const mode: BackendMode = modeOverride && VALID_MODES.includes(modeOverride)
-    ? modeOverride
-    : VALID_MODES.includes(savedMode)
-      ? savedMode
-      : 'cloud'
+  const mode: BackendMode =
+    modeOverride && VALID_MODES.includes(modeOverride)
+      ? modeOverride
+      : VALID_MODES.includes(savedMode)
+        ? savedMode
+        : 'cloud'
 
   const preset = PROVIDER_PRESETS[mode]
   const store = readProviderStore()
   const entry = store[mode] || {}
 
-  const stationEndpoint = localStorage.getItem('moondream_station_endpoint') || 'http://localhost:2020/v1'
+  const stationEndpoint = localStorage.getItem('moondream_station_endpoint') || DEFAULT_STATION_ENDPOINT
   const apiKey =
     mode === 'cloud'
       ? entry.apiKey ?? localStorage.getItem('moondream_api_key') ?? ''
@@ -188,9 +213,19 @@ export function saveBackendConfig(config: BackendConfig): void {
   localStorage.setItem('moondream_mode', config.mode)
 
   if (config.mode === 'cloud') {
-    localStorage.setItem('moondream_api_key', config.apiKey.trim())
+    const trimmedKey = config.apiKey.trim()
+    if (trimmedKey) {
+      localStorage.setItem('moondream_api_key', trimmedKey)
+    } else {
+      localStorage.removeItem('moondream_api_key')
+    }
   } else if (config.mode === 'station') {
-    localStorage.setItem('moondream_station_endpoint', config.stationEndpoint.trim())
+    const trimmedEndpoint = config.stationEndpoint.trim()
+    if (trimmedEndpoint && trimmedEndpoint !== DEFAULT_STATION_ENDPOINT) {
+      localStorage.setItem('moondream_station_endpoint', trimmedEndpoint)
+    } else {
+      localStorage.removeItem('moondream_station_endpoint')
+    }
   }
 
   const store = readProviderStore()
@@ -202,12 +237,30 @@ export function saveBackendConfig(config: BackendConfig): void {
   localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify(store))
 }
 
-export function isBackendConfigValid(config: BackendConfig): boolean {
+export function clearProviderApiKey(mode: BackendMode): void {
+  if (mode === 'cloud') {
+    localStorage.removeItem('moondream_api_key')
+  }
+  const store = readProviderStore()
+  if (store[mode]) {
+    store[mode] = { ...store[mode], apiKey: '' }
+    localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify(store))
+  }
+}
+
+export function hasEnvApiKey(mode: BackendMode, envKeys?: EnvKeyMap): boolean {
+  if (!envKeys) return false
+  const preset = PROVIDER_PRESETS[mode]
+  return Boolean(envKeys[preset.provider])
+}
+
+export function isBackendConfigValid(config: BackendConfig, envKeys?: EnvKeyMap): boolean {
   const preset = PROVIDER_PRESETS[config.mode]
   if (config.mode === 'station') {
     return Boolean(config.stationEndpoint.trim())
   }
-  if (preset.requiresApiKey && !config.apiKey.trim()) {
+  const envAvailable = hasEnvApiKey(config.mode, envKeys)
+  if (preset.requiresApiKey && !config.apiKey.trim() && !envAvailable) {
     return false
   }
   if (config.mode === 'openai-compatible') {
@@ -219,6 +272,10 @@ export function isBackendConfigValid(config: BackendConfig): boolean {
   return true
 }
 
+export function isModeConfigured(mode: BackendMode, envKeys?: EnvKeyMap): boolean {
+  return isBackendConfigValid(loadBackendConfig(mode), envKeys)
+}
+
 export function isMultimodalLLMMode(mode: BackendMode): boolean {
   return PROVIDER_PRESETS[mode].group === 'llm'
 }
@@ -226,6 +283,7 @@ export function isMultimodalLLMMode(mode: BackendMode): boolean {
 export function appendBackendFormData(form: FormData, config: BackendConfig): void {
   const preset = PROVIDER_PRESETS[config.mode]
   form.append('provider', preset.provider)
+  form.append('mode', config.mode)
 
   if (config.mode === 'cloud') {
     if (config.apiKey.trim()) form.append('api_key', config.apiKey.trim())

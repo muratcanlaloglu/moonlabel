@@ -1,4 +1,5 @@
 from pathlib import Path
+import importlib.util
 import io
 import json
 import zipfile
@@ -42,7 +43,64 @@ def _build_backend(
 
 @app.get("/api/providers")
 async def list_providers():
-    return {"providers": PROVIDER_DEFAULTS}
+    env_keys = {
+        name: any(bool(os.environ.get(env_name)) for env_name in info.get("api_key_envs", []))
+        for name, info in PROVIDER_DEFAULTS.items()
+    }
+    return {"providers": PROVIDER_DEFAULTS, "env_keys": env_keys}
+
+
+@app.post("/api/test-connection")
+async def test_connection(
+    provider: Optional[str] = Form(None),
+    model: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
+    base_url: Optional[str] = Form(None),
+    station_endpoint: Optional[str] = Form(None),
+    mode: Optional[str] = Form(None),
+):
+    resolved_provider = (provider or "moondream").strip().lower()
+
+    # For local Moondream HF mode, verify optional dependencies without triggering a multi-GB weight download
+    if resolved_provider == "moondream" and mode == "local":
+        missing = [pkg for pkg in ("torch", "transformers") if importlib.util.find_spec(pkg) is None]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Local Hugging Face mode requires optional packages ({', '.join(missing)}). Install with: pip install 'moonlabel[local]'",
+            )
+        return {"ok": True, "message": "Local Hugging Face dependencies are installed and ready."}
+
+    backend = _build_backend(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        station_endpoint=station_endpoint,
+    )
+
+    with NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+        Image.new("RGB", (32, 32), color=(64, 96, 160)).save(tmp, format="JPEG")
+        tmp_path = Path(tmp.name)
+
+    try:
+        prompt = None if resolved_provider == "moondream" else "Reply with OK."
+        _, reply = backend.caption(str(tmp_path), length="short", prompt=prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Connection test failed: {exc}")
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    preview = (reply or "").strip()
+    if len(preview) > 60:
+        preview = preview[:57] + "..."
+    return {
+        "ok": True,
+        "message": f"Connected successfully{f' ({preview})' if preview else ''}.",
+    }
 
 
 @app.post("/api/caption")

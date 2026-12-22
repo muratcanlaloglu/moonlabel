@@ -1,325 +1,749 @@
-import { saveAs } from 'file-saver';
-import { useState, useEffect, useCallback } from 'react';
-import { appendBackendFormData, loadBackendConfig } from '../utils/backendConfig';
-
-interface Detection {
-  label: string
-  x_center: number
-  y_center: number
-  width: number
-  height: number
-}
-
-interface ImageResult {
-  file: File;
-  previewUrl: string;
-  detections: Detection[];
-}
+import { useState, useEffect, useCallback, useRef } from 'react'
+import {
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  EyeOff,
+  Loader2,
+  Maximize2,
+  Pencil,
+  PlusSquare,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { type Detection, type ImageResult, createId } from '../types'
+import { assignUniqueExportNames, downloadBlob, parseApiError } from '../utils/download'
 
 interface ResultsPanelProps {
-  results: ImageResult[];
+  results: ImageResult[]
+  onDeleteDetection: (imageId: string, detectionId: string) => void
+  onUpdateDetectionLabel: (imageId: string, detectionId: string, newLabel: string) => void
+  onAddDetection: (imageId: string, detection: Detection) => void
+  onRemoveImage: (imageId: string) => void
+  onRetryImage: (imageId: string) => void
+  onClearAll: () => void
 }
 
-export default function ResultsPanel({ results }: ResultsPanelProps) {
-  const [selectedImageIndex, setSelectedImageIndex] = useState<number | null>(null);
-  const [exportFormat, setExportFormat] = useState<'yolo' | 'voc' | 'coco' | 'caption'>('yolo');
-  const [captionLength, setCaptionLength] = useState<'short' | 'normal' | 'long'>('short');
-  
-  // flatten detections
-  const allDetections = results.flatMap(img => img.detections);
+const CLASS_COLORS = [
+  '#ef4444',
+  '#3b82f6',
+  '#10b981',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+  '#06b6d4',
+  '#f97316',
+  '#14b8a6',
+  '#6366f1',
+  '#84cc16',
+  '#059669',
+  '#a855f7',
+  '#d946ef',
+  '#f43f5e',
+  '#0ea5e9',
+]
 
-  // Build mapping from label to YOLO class index and maintain ordered list of unique labels
-  const uniqueLabels = Array.from(new Set(allDetections.map(det => det.label)));
-  const labelToIndex: Record<string, number> = Object.fromEntries(uniqueLabels.map((lbl, idx) => [lbl, idx]));
+interface DraftBox {
+  startX: number
+  startY: number
+  currX: number
+  currY: number
+}
 
-  // Color palette for different classes
-  const colors = [
-    '#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#6366f1', '#f97316',
-    '#14b8a6', '#06b6d4', '#84cc16', '#059669', '#7c3aed', '#d946ef', '#f43f5e', '#f59e0b'
-  ];
+export default function ResultsPanel({
+  results,
+  onDeleteDetection,
+  onUpdateDetectionLabel,
+  onAddDetection,
+  onRemoveImage,
+  onRetryImage,
+  onClearAll,
+}: ResultsPanelProps) {
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null)
+  const [exportFormat, setExportFormat] = useState<'yolo' | 'voc' | 'coco'>('yolo')
+  const [isExporting, setIsExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [hiddenLabels, setHiddenLabels] = useState<Set<string>>(new Set())
+  const [hoveredDetId, setHoveredDetId] = useState<string | null>(null)
+  const [isDrawMode, setIsDrawMode] = useState(false)
+  const [drawLabel, setDrawLabel] = useState('')
+  const [draftBox, setDraftBox] = useState<DraftBox | null>(null)
+  const imageWrapRef = useRef<HTMLDivElement>(null)
+
+  const selectedIndex = selectedImageId
+    ? results.findIndex((r) => r.id === selectedImageId)
+    : -1
+  const selectedImage = selectedIndex >= 0 ? results[selectedIndex] : null
+
+  const allDetections = results.flatMap((img) => img.detections)
+  const failedCount = results.filter((img) => Boolean(img.error)).length
+
+  const labelCounts = new Map<string, number>()
+  for (const det of allDetections) {
+    labelCounts.set(det.label, (labelCounts.get(det.label) ?? 0) + 1)
+  }
+  const uniqueLabels = Array.from(labelCounts.keys())
+  const labelToIndex: Record<string, number> = Object.fromEntries(
+    uniqueLabels.map((lbl, idx) => [lbl, idx]),
+  )
 
   const getColorForLabel = (label: string) => {
-    const index = labelToIndex[label];
-    return colors[index % colors.length];
-  };
+    const idx = labelToIndex[label] ?? 0
+    return CLASS_COLORS[idx % CLASS_COLORS.length]
+  }
 
-  // Handle keyboard navigation
-  const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    if (selectedImageIndex === null) return;
-    
-    switch (e.key) {
-      case 'Escape':
-        setSelectedImageIndex(null);
-        break;
-      case 'ArrowLeft':
-        e.preventDefault();
-        setSelectedImageIndex(prev => prev === null ? null : prev > 0 ? prev - 1 : results.length - 1);
-        break;
-      case 'ArrowRight':
-        e.preventDefault();
-        setSelectedImageIndex(prev => prev === null ? null : prev < results.length - 1 ? prev + 1 : 0);
-        break;
-    }
-  }, [selectedImageIndex, results.length]);
-
-  // Add/remove keyboard event listeners
+  // Keep drawLabel seeded with a sensible class name
   useEffect(() => {
-    if (selectedImageIndex !== null) {
-      document.addEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = 'hidden'; // Prevent background scroll
-      return () => {
-        document.removeEventListener('keydown', handleKeyDown);
-        document.body.style.overflow = 'unset';
-      };
+    if (!drawLabel && uniqueLabels.length > 0) {
+      setDrawLabel(uniqueLabels[0])
     }
-  }, [handleKeyDown, selectedImageIndex]);
+  }, [drawLabel, uniqueLabels])
 
-  const openImageModal = (index: number) => {
-    setSelectedImageIndex(index);
-  };
+  const closeImageModal = useCallback(() => {
+    setSelectedImageId(null)
+    setHoveredDetId(null)
+    setIsDrawMode(false)
+    setDraftBox(null)
+  }, [])
 
-  const closeImageModal = () => {
-    setSelectedImageIndex(null);
-  };
+  const goToPrevious = useCallback(() => {
+    if (results.length <= 1 || selectedIndex < 0) return
+    const prevIdx = selectedIndex > 0 ? selectedIndex - 1 : results.length - 1
+    setSelectedImageId(results[prevIdx].id)
+    setHoveredDetId(null)
+    setDraftBox(null)
+  }, [results, selectedIndex])
 
-  const goToPrevious = () => {
-    setSelectedImageIndex(prev => prev === null ? null : prev > 0 ? prev - 1 : results.length - 1);
-  };
+  const goToNext = useCallback(() => {
+    if (results.length <= 1 || selectedIndex < 0) return
+    const nextIdx = selectedIndex < results.length - 1 ? selectedIndex + 1 : 0
+    setSelectedImageId(results[nextIdx].id)
+    setHoveredDetId(null)
+    setDraftBox(null)
+  }, [results, selectedIndex])
 
-  const goToNext = () => {
-    setSelectedImageIndex(prev => prev === null ? null : prev < results.length - 1 ? prev + 1 : 0);
-  };
+  useEffect(() => {
+    if (!selectedImage) return
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+
+      if (e.key === 'Escape') {
+        if (isDrawMode) {
+          setIsDrawMode(false)
+          setDraftBox(null)
+        } else {
+          closeImageModal()
+        }
+        return
+      }
+      if (isTyping) return
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        goToPrevious()
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        goToNext()
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      document.body.style.overflow = ''
+    }
+  }, [selectedImage, isDrawMode, closeImageModal, goToPrevious, goToNext])
+
+  const toggleLabelVisibility = (label: string) => {
+    setHiddenLabels((prev) => {
+      const next = new Set(prev)
+      if (next.has(label)) next.delete(label)
+      else next.add(label)
+      return next
+    })
+  }
+
+  const getNormalizedPointerPos = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = imageWrapRef.current?.getBoundingClientRect()
+    if (!rect || rect.width === 0 || rect.height === 0) return null
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    return { x, y }
+  }
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDrawMode || !selectedImage) return
+    const pos = getNormalizedPointerPos(e)
+    if (!pos) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    setDraftBox({ startX: pos.x, startY: pos.y, currX: pos.x, currY: pos.y })
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draftBox) return
+    const pos = getNormalizedPointerPos(e)
+    if (!pos) return
+    setDraftBox((prev) => (prev ? { ...prev, currX: pos.x, currY: pos.y } : null))
+  }
+
+  const handlePointerUp = () => {
+    if (!draftBox || !selectedImage) return
+    const xMin = Math.min(draftBox.startX, draftBox.currX)
+    const yMin = Math.min(draftBox.startY, draftBox.currY)
+    const width = Math.abs(draftBox.currX - draftBox.startX)
+    const height = Math.abs(draftBox.currY - draftBox.startY)
+    setDraftBox(null)
+
+    if (width >= 0.01 && height >= 0.01) {
+      const label = drawLabel.trim() || uniqueLabels[0] || 'object'
+      onAddDetection(selectedImage.id, {
+        id: createId(),
+        label,
+        x_center: xMin + width / 2,
+        y_center: yMin + height / 2,
+        width,
+        height,
+      })
+    }
+  }
 
   const downloadDataset = async () => {
+    if (results.length === 0 || isExporting) return
+    setIsExporting(true)
+    setExportError(null)
     try {
-      const form = new FormData();
-      form.append('export_format', exportFormat);
+      const form = new FormData()
+      form.append('export_format', exportFormat)
 
-      if (exportFormat === 'caption') {
-        form.append('caption_length', captionLength);
-        appendBackendFormData(form, loadBackendConfig());
-        form.append('annotations', JSON.stringify({}));
-      } else {
-        type YoloAnn = { label: string; x_center: number; y_center: number; width: number; height: number };
-        const annMap: Record<string, YoloAnn[]> = {};
-        for (const img of results) {
-          annMap[img.file.name] = img.detections.map(det => ({
-            label: det.label,
-            x_center: det.x_center,
-            y_center: det.y_center,
-            width: det.width,
-            height: det.height,
-          }));
-        }
-        form.append('annotations', JSON.stringify(annMap));
-        form.append('classes', JSON.stringify(uniqueLabels));
+      type ExportAnn = {
+        label: string
+        x_center: number
+        y_center: number
+        width: number
+        height: number
       }
-      for (const img of results) {
-        form.append('images', img.file, img.file.name);
+      const annMap: Record<string, ExportAnn[]> = {}
+      const named = assignUniqueExportNames(results)
+
+      for (const { item, exportName } of named) {
+        annMap[exportName] = item.detections.map((det) => ({
+          label: det.label,
+          x_center: det.x_center,
+          y_center: det.y_center,
+          width: det.width,
+          height: det.height,
+        }))
+        form.append('images', item.file, exportName)
       }
-      const res = await fetch('/api/export', { method: 'POST', body: form });
-      if (!res.ok) throw new Error(`Export failed: ${res.status}`);
-      const blob = await res.blob();
-      saveAs(blob, 'dataset.zip');
+
+      form.append('annotations', JSON.stringify(annMap))
+      form.append('classes', JSON.stringify(uniqueLabels))
+
+      const res = await fetch('/api/export', { method: 'POST', body: form })
+      if (!res.ok) {
+        throw new Error(await parseApiError(res, 'Export failed'))
+      }
+      const blob = await res.blob()
+      downloadBlob(blob, `moonlabel-${exportFormat}.zip`)
     } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error(err);
-      alert('Export failed. Please try again.');
+      setExportError(err instanceof Error ? err.message : 'Export failed. Please try again.')
+    } finally {
+      setIsExporting(false)
     }
-  };
+  }
 
   return (
-    <div className="mt-6 space-y-6">
-      {/* Summary Card */}
-      <div className="bg-white dark:bg-gray-800 rounded-lg p-6 border border-gray-200 dark:border-gray-700">
-          <div className="flex justify-between items-center mb-4">
-            <h3 className="text-lg font-semibold">
-              Detection Results ({allDetections.length} objects in {results.length} image{results.length!==1?'s':''})
+    <section className="mt-6 space-y-5">
+      {/* Summary & Export Bar */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Detection Results
             </h3>
-            <div className="flex gap-2">
-              <div className="flex items-center gap-2">
-                <select
-                  value={exportFormat}
-                  onChange={(e) => setExportFormat(e.target.value as 'yolo' | 'voc' | 'coco' | 'caption')}
-                  className="px-2 py-2 bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
-                  title="Export format"
-                >
-                  <option value="yolo">YOLO</option>
-                  <option value="voc">VOC</option>
-                  <option value="coco">COCO</option>
-                  <option value="caption">Caption</option>
-                </select>
-                {exportFormat === 'caption' && (
-                  <select
-                    value={captionLength}
-                    onChange={(e) => setCaptionLength(e.target.value as 'short' | 'normal' | 'long')}
-                    className="px-2 py-2 bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
-                    title="Caption length"
-                  >
-                    <option value="short">Short</option>
-                    <option value="normal">Normal</option>
-                    <option value="long">Long</option>
-                  </select>
-                )}
-              </div>
-              <button
-                onClick={downloadDataset}
-                className="px-4 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg text-sm transition-colors"
-              >
-              📦 Download {exportFormat.toUpperCase()}
-              </button>
-            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Click any image to inspect, rename, delete, or draw bounding boxes.
+            </p>
           </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="bg-gray-100 dark:bg-gray-700 rounded-lg p-4 text-center border border-gray-200 dark:border-gray-600">
-            <div className="text-2xl font-bold text-blue-600 dark:text-blue-400">{results.length}</div>
-            <div className="text-sm text-gray-600 dark:text-gray-400">Images</div>
-          </div>
-          <div className="bg-gray-100 dark:bg-gray-700 rounded-lg p-4 text-center border border-gray-200 dark:border-gray-600">
-            <div className="text-2xl font-bold text-green-600 dark:text-green-400">{allDetections.length}</div>
-            <div className="text-sm text-gray-600 dark:text-gray-400">Objects Detected</div>
-          </div>
-          <div className="bg-gray-100 dark:bg-gray-700 rounded-lg p-4 text-center border border-gray-200 dark:border-gray-600">
-            <div className="text-2xl font-bold text-purple-600 dark:text-purple-400">{new Set(allDetections.map(d=>d.label)).size}</div>
-            <div className="text-sm text-gray-600 dark:text-gray-400">Unique Labels</div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onClearAll}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-300 dark:hover:border-rose-500/40 transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clear All
+            </button>
+
+            <label htmlFor="export-format-select" className="sr-only">
+              Export format
+            </label>
+            <select
+              id="export-format-select"
+              value={exportFormat}
+              onChange={(e) => setExportFormat(e.target.value as 'yolo' | 'voc' | 'coco')}
+              className="px-3 py-2 rounded-lg text-sm font-medium bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              title="Export format"
+            >
+              <option value="yolo">YOLO (.txt + data.yaml)</option>
+              <option value="coco">COCO (instances.json)</option>
+              <option value="voc">Pascal VOC (.xml)</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={downloadDataset}
+              disabled={isExporting || results.length === 0}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              {isExporting ? 'Exporting...' : `Export ${exportFormat.toUpperCase()}`}
+            </button>
           </div>
         </div>
-      </div>
 
-      {/* Image previews */}
-      <div className="flex flex-wrap gap-6 items-start">
-        {results.map((img, idx) => (
-          <div key={idx} className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden w-full md:w-[calc(50%-0.75rem)] lg:w-[calc(33.333%-0.75rem)]">
+        {/* Stats */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="rounded-lg px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-xl font-bold text-slate-900 dark:text-white">{results.length}</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Images</div>
+          </div>
+          <div className="rounded-lg px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-xl font-bold text-indigo-600 dark:text-indigo-400">{allDetections.length}</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Detections</div>
+          </div>
+          <div className="rounded-lg px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400">{uniqueLabels.length}</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Classes</div>
+          </div>
+          <div className="rounded-lg px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800">
             <div
-              className="relative cursor-pointer w-full"
-              onClick={() => openImageModal(idx)}
+              className={`text-xl font-bold ${
+                failedCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400 dark:text-slate-500'
+              }`}
             >
-              <img
-                src={img.previewUrl}
-                alt={`preview-${idx}`}
-                className="w-full h-auto object-contain z-0"
-              />
-
-              {/* Bounding boxes, layered on top */}
-              <div className="absolute inset-0 w-full h-full pointer-events-none z-10 bg-transparent">
-                {img.detections.map((det, i) => {
-                  const left = (det.x_center - det.width / 2) * 100;
-                  const top = (det.y_center - det.height / 2) * 100;
-                  const width = det.width * 100;
-                  const height = det.height * 100;
-                  const color = getColorForLabel(det.label);
-                  return (
-                    <div
-                      key={i}
-                      className="absolute border-2 pointer-events-none bg-transparent"
-                      style={{ 
-                        left: `${left}%`, 
-                        top: `${top}%`, 
-                        width: `${width}%`, 
-                        height: `${height}%`,
-                        borderColor: color
-                      }}
-                    >
-                      <span 
-                        className="absolute top-0 left-0 text-xs font-semibold px-1"
-                        style={{ color: color, textShadow: '1px 1px 2px rgba(0,0,0,0.8)' }}
-                      >
-                        {det.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+              {failedCount}
             </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Failed</div>
           </div>
-        ))}
+        </div>
+
+        {/* Class legend & filter */}
+        {uniqueLabels.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">Classes:</span>
+            {uniqueLabels.map((label) => {
+              const color = getColorForLabel(label)
+              const isHidden = hiddenLabels.has(label)
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => toggleLabelVisibility(label)}
+                  aria-pressed={!isHidden}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-all cursor-pointer ${
+                    isHidden
+                      ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/40 text-slate-400 line-through opacity-70'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: color, opacity: isHidden ? 0.35 : 1 }}
+                  />
+                  <span>{label}</span>
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                    {labelCounts.get(label)}
+                  </span>
+                  {isHidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 opacity-50" />}
+                </button>
+              )
+            })}
+            {hiddenLabels.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setHiddenLabels(new Set())}
+                className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline ml-1 cursor-pointer"
+              >
+                Show all
+              </button>
+            )}
+          </div>
+        )}
+
+        {exportError && (
+          <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-xs text-rose-800 dark:text-rose-200">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{exportError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setExportError(null)}
+              aria-label="Dismiss export error"
+              className="p-0.5 hover:opacity-75 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Image Modal */}
-      {selectedImageIndex !== null && (
-        <div className="fixed inset-0 bg-black bg-opacity-90 flex items-center justify-center z-50">
-          <div className="relative max-w-7xl max-h-full w-full h-full flex items-center justify-center p-4">
-            {/* Close button */}
-            <button
-              onClick={closeImageModal}
-              className="absolute top-4 right-4 text-white hover:text-gray-300 text-2xl z-10"
+      {/* Responsive CSS Grid of Image Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 items-start">
+        {results.map((img) => {
+          const visibleDetections = img.detections.filter((d) => !hiddenLabels.has(d.label))
+          return (
+            <article
+              key={img.id}
+              className={`bg-white dark:bg-slate-900 rounded-xl border overflow-hidden shadow-xs flex flex-col ${
+                img.error
+                  ? 'border-rose-300 dark:border-rose-500/40'
+                  : 'border-slate-200 dark:border-slate-800'
+              }`}
             >
-              ✕
-            </button>
-            
-            {/* Navigation buttons */}
-            {results.length > 1 && (
-              <>
-                <button
-                  onClick={goToPrevious}
-                  className="absolute left-4 top-1/2 -translate-y-1/2 text-white hover:text-gray-300 text-3xl z-10"
-                >
-                  ‹
-                </button>
-                <button
-                  onClick={goToNext}
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-white hover:text-gray-300 text-3xl z-10"
-                >
-                  ›
-                </button>
-              </>
-            )}
-            
-            {/* Image with detections */}
-            <div className="relative max-w-full max-h-full">
-              <img 
-                src={results[selectedImageIndex].previewUrl} 
-                alt={`full-${selectedImageIndex}`} 
-                className="max-w-full max-h-full object-contain"
-              />
-              {/* Bounding boxes for modal */}
-              {results[selectedImageIndex].detections.map((det, i) => {
-                const left = (det.x_center - det.width / 2) * 100;
-                const top = (det.y_center - det.height / 2) * 100;
-                const width = det.width * 100;
-                const height = det.height * 100;
-                const color = getColorForLabel(det.label);
-                return (
-                  <div
-                    key={i}
-                    className="absolute border-2"
-                    style={{ 
-                      left: `${left}%`, 
-                      top: `${top}%`, 
-                      width: `${width}%`, 
-                      height: `${height}%`,
-                      borderColor: color
-                    }}
-                  >
-                    <span 
-                      className="absolute top-0 left-0 text-sm font-semibold px-1"
-                      style={{ color: color, textShadow: '1px 1px 2px rgba(0,0,0,0.8)' }}
-                    >
-                      {det.label}
-                    </span>
+              {/* Image preview with layered boxes */}
+              <button
+                type="button"
+                onClick={() => setSelectedImageId(img.id)}
+                aria-label={`Inspect ${img.file.name} (${img.detections.length} detections)`}
+                className="group relative w-full text-left bg-slate-100 dark:bg-slate-950/60 cursor-pointer focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 outline-none"
+              >
+                <div className="relative w-full">
+                  <img
+                    src={img.previewUrl}
+                    alt={img.file.name}
+                    className="block w-full h-auto"
+                  />
+
+                  <div className="absolute inset-0 pointer-events-none">
+                    {visibleDetections.map((det) => {
+                      const left = (det.x_center - det.width / 2) * 100
+                      const top = (det.y_center - det.height / 2) * 100
+                      const width = det.width * 100
+                      const height = det.height * 100
+                      const color = getColorForLabel(det.label)
+                      return (
+                        <div
+                          key={det.id}
+                          className="absolute border-2 rounded-[2px]"
+                          style={{
+                            left: `${left}%`,
+                            top: `${top}%`,
+                            width: `${width}%`,
+                            height: `${height}%`,
+                            borderColor: color,
+                          }}
+                        >
+                          <span
+                            className="absolute -top-px -left-px px-1.5 py-0.5 text-[10px] leading-tight font-semibold text-white rounded-br-[3px] shadow-xs max-w-full truncate"
+                            style={{ backgroundColor: color }}
+                          >
+                            {det.label}
+                          </span>
+                        </div>
+                      )
+                    })}
                   </div>
-                );
-              })}
+                </div>
+
+                <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-slate-950/75 text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                  <Maximize2 className="w-3 h-3" />
+                  Inspect &amp; Edit
+                </span>
+              </button>
+
+              {/* Per-image error banner */}
+              {img.error && (
+                <div className="px-3 py-2 bg-rose-50 dark:bg-rose-500/10 border-t border-rose-200 dark:border-rose-500/30 flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span className="line-clamp-2 break-words">{img.error}</span>
+                </div>
+              )}
+
+              {/* Card footer */}
+              <div className="px-3.5 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate" title={img.file.name}>
+                    {img.file.name}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {img.detections.length} object{img.detections.length !== 1 ? 's' : ''}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onRetryImage(img.id)}
+                    disabled={img.isRetrying}
+                    title={img.error ? 'Retry detection' : 'Re-run detection'}
+                    aria-label={`Re-run detection on ${img.file.name}`}
+                    className="p-1.5 rounded-md text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${img.isRetrying ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveImage(img.id)}
+                    title="Remove image"
+                    aria-label={`Remove ${img.file.name}`}
+                    className="p-1.5 rounded-md text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </article>
+          )
+        })}
+      </div>
+
+      {/* Interactive Inspector & Annotation Editor Modal */}
+      {selectedImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Inspector for ${selectedImage.file.name}`}
+          onClick={closeImageModal}
+        >
+          <div
+            className="w-full max-w-6xl max-h-[92vh] bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-900/90">
+              <div className="flex items-center gap-3 min-w-0">
+                {results.length > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={goToPrevious}
+                      aria-label="Previous image"
+                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={goToNext}
+                      aria-label="Next image"
+                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white truncate">{selectedImage.file.name}</p>
+                  <p className="text-xs text-slate-400">
+                    {selectedIndex + 1} of {results.length} · {selectedImage.detections.length} detection
+                    {selectedImage.detections.length !== 1 ? 's' : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Draw new box controls */}
+                <button
+                  type="button"
+                  onClick={() => setIsDrawMode((v) => !v)}
+                  aria-pressed={isDrawMode}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                    isDrawMode
+                      ? 'bg-indigo-600 border-indigo-500 text-white'
+                      : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                  }`}
+                >
+                  <PlusSquare className="w-3.5 h-3.5" />
+                  {isDrawMode ? 'Drawing Box (drag on image)' : 'Draw Box'}
+                </button>
+
+                {isDrawMode && (
+                  <input
+                    type="text"
+                    value={drawLabel}
+                    onChange={(e) => setDrawLabel(e.target.value)}
+                    placeholder="Class label..."
+                    aria-label="Label for new bounding box"
+                    className="w-32 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 border border-slate-700 text-white placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
+                  />
+                )}
+
+                <button
+                  type="button"
+                  onClick={closeImageModal}
+                  aria-label="Close inspector"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
-            
-            {/* Image info */}
-            <div className="absolute bottom-4 left-4 text-white bg-black bg-opacity-50 px-3 py-2 rounded">
-              <div className="text-sm">
-                {results[selectedImageIndex].file.name}
+
+            {/* Modal Content: Canvas + Sidebar */}
+            <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+              {/* Image stage — wrapper tightly matches rendered image dimensions 1:1 */}
+              <div className="flex-1 min-h-[260px] flex items-center justify-center p-4 bg-slate-950 overflow-auto">
+                <div
+                  ref={imageWrapRef}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  className={`relative inline-block leading-none select-none ${
+                    isDrawMode ? 'cursor-crosshair touch-none' : ''
+                  }`}
+                >
+                  <img
+                    src={selectedImage.previewUrl}
+                    alt={selectedImage.file.name}
+                    draggable={false}
+                    className="block max-h-[72vh] max-w-full w-auto h-auto rounded"
+                  />
+
+                  {/* Existing boxes */}
+                  {selectedImage.detections
+                    .filter((d) => !hiddenLabels.has(d.label))
+                    .map((det) => {
+                      const left = (det.x_center - det.width / 2) * 100
+                      const top = (det.y_center - det.height / 2) * 100
+                      const width = det.width * 100
+                      const height = det.height * 100
+                      const color = getColorForLabel(det.label)
+                      const isHighlighted = hoveredDetId === det.id
+                      return (
+                        <div
+                          key={det.id}
+                          className="absolute pointer-events-none transition-all"
+                          style={{
+                            left: `${left}%`,
+                            top: `${top}%`,
+                            width: `${width}%`,
+                            height: `${height}%`,
+                            border: `${isHighlighted ? 3 : 2}px solid ${color}`,
+                            backgroundColor: isHighlighted ? `${color}28` : 'transparent',
+                          }}
+                        >
+                          <span
+                            className="absolute -top-px -left-px px-1.5 py-0.5 text-[11px] leading-tight font-semibold text-white rounded-br-[3px] shadow-sm whitespace-nowrap"
+                            style={{ backgroundColor: color }}
+                          >
+                            {det.label}
+                          </span>
+                        </div>
+                      )
+                    })}
+
+                  {/* In-progress drawn box */}
+                  {draftBox && (
+                    <div
+                      className="absolute border-2 border-dashed border-indigo-400 bg-indigo-500/20 pointer-events-none"
+                      style={{
+                        left: `${Math.min(draftBox.startX, draftBox.currX) * 100}%`,
+                        top: `${Math.min(draftBox.startY, draftBox.currY) * 100}%`,
+                        width: `${Math.abs(draftBox.currX - draftBox.startX) * 100}%`,
+                        height: `${Math.abs(draftBox.currY - draftBox.startY) * 100}%`,
+                      }}
+                    />
+                  )}
+                </div>
               </div>
-              <div className="text-xs opacity-75">
-                {selectedImageIndex + 1} of {results.length} • {results[selectedImageIndex].detections.length} detection{results[selectedImageIndex].detections.length !== 1 ? 's' : ''}
-              </div>
+
+              {/* Annotation editor sidebar */}
+              <aside className="w-full lg:w-76 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-900 flex flex-col max-h-64 lg:max-h-none">
+                <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Annotations ({selectedImage.detections.length})
+                  </span>
+                  <span className="text-[11px] text-slate-500 inline-flex items-center gap-1">
+                    <Pencil className="w-3 h-3" />
+                    Inline edit
+                  </span>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  {selectedImage.detections.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      No bounding boxes on this image. Toggle <strong>Draw Box</strong> above to add one.
+                    </p>
+                  ) : (
+                    selectedImage.detections.map((det) => {
+                      const color = getColorForLabel(det.label)
+                      return (
+                        <div
+                          key={det.id}
+                          onMouseEnter={() => setHoveredDetId(det.id)}
+                          onMouseLeave={() => setHoveredDetId(null)}
+                          className={`flex items-center gap-2 p-2 rounded-lg border transition-colors ${
+                            hoveredDetId === det.id
+                              ? 'border-indigo-500/60 bg-slate-800'
+                              : 'border-slate-800 bg-slate-950/50'
+                          }`}
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: color }}
+                          />
+                          <input
+                            type="text"
+                            value={det.label}
+                            onChange={(e) =>
+                              onUpdateDetectionLabel(selectedImage.id, det.id, e.target.value)
+                            }
+                            aria-label="Edit detection label"
+                            className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-100 focus:outline-none focus:bg-slate-800 px-1.5 py-0.5 rounded"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onDeleteDetection(selectedImage.id, det.id)}
+                            aria-label={`Delete ${det.label} box`}
+                            className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+
+                <div className="p-3 border-t border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onRetryImage(selectedImage.id)}
+                    disabled={selectedImage.isRetrying}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${selectedImage.isRetrying ? 'animate-spin' : ''}`} />
+                    Re-run
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idToRemove = selectedImage.id
+                      closeImageModal()
+                      onRemoveImage(idToRemove)
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove image
+                  </button>
+                </div>
+              </aside>
             </div>
           </div>
-          
-          {/* Click outside to close */}
-          <div 
-            className="absolute inset-0 -z-10" 
-            onClick={closeImageModal}
-          />
         </div>
       )}
-    </div>
-  );
+    </section>
+  )
 }

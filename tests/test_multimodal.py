@@ -347,11 +347,14 @@ class TestFastAPIServer(unittest.TestCase):
         # /api/providers
         res = client.get("/api/providers")
         self.assertEqual(res.status_code, 200)
-        providers = res.json()["providers"]
+        body = res.json()
+        providers = body["providers"]
         self.assertIn("openai", providers)
         self.assertIn("gemini", providers)
         self.assertIn("anthropic", providers)
         self.assertIn("ollama", providers)
+        self.assertIn("env_keys", body)
+        self.assertIsInstance(body["env_keys"]["openai"], bool)
 
         buf = io.BytesIO()
         Image.new("RGB", (100, 100), (255, 0, 0)).save(buf, format="JPEG")
@@ -376,6 +379,14 @@ class TestFastAPIServer(unittest.TestCase):
             )
             self.assertEqual(cap_res.status_code, 200)
             self.assertIn("Caption (normal)", cap_res.json()["caption"])
+
+            # /api/test-connection
+            test_res = client.post(
+                "/api/test-connection",
+                data={"provider": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"},
+            )
+            self.assertEqual(test_res.status_code, 200)
+            self.assertTrue(test_res.json()["ok"])
 
             # Export precomputed captions without calling backend again
             exp_res = client.post(

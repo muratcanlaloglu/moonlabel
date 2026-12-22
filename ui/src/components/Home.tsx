@@ -1,299 +1,610 @@
-import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import {
+  AlertCircle,
+  FileText,
+  Moon,
+  Scan,
+  Settings2,
+  Sun,
+  X,
+} from 'lucide-react'
 import { useTheme } from '../contexts/useTheme'
 import UploadArea from './UploadArea'
 import ResultsPanel from './ResultsPanel'
+import CaptionPanel from './CaptionPanel'
+import SettingsDrawer from './SettingsDrawer'
 import logo from '../assets/moonlabellogo.svg'
 import {
+  type CaptionItem,
+  type Detection,
+  type EnvKeyMap,
+  type ImageResult,
+  createId,
+} from '../types'
+import {
   type BackendConfig,
+  PROVIDER_PRESETS,
   appendBackendFormData,
+  isBackendConfigValid,
   isMultimodalLLMMode,
   loadBackendConfig,
 } from '../utils/backendConfig'
-
-interface Detection {
-  label: string
-  x_center: number
-  y_center: number
-  width: number
-  height: number
-}
-
-interface ImageResult {
-  file: File
-  previewUrl: string
-  detections: Detection[]
-}
-
-interface CaptionItem {
-  file: File
-  previewUrl: string
-  caption: string
-}
-
-async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
-  try {
-    const data = await response.json()
-    if (data && typeof data.detail === 'string') {
-      return data.detail
-    }
-  } catch {
-    // ignore JSON parse errors
-  }
-  return `${fallback}: ${response.statusText || response.status}`
-}
+import { parseApiError } from '../utils/download'
 
 export default function Home() {
+  const location = useLocation()
   const navigate = useNavigate()
   const { theme, toggleTheme } = useTheme()
-  const [isProcessing, setIsProcessing] = useState(false)
-  const [results, setResults] = useState<ImageResult[]>([])
-  const [error, setError] = useState<string | null>(null)
+
   const [datasetType, setDatasetType] = useState<'detect' | 'caption'>('detect')
+  const [config, setConfig] = useState<BackendConfig>(() => loadBackendConfig())
+  const [envKeys, setEnvKeys] = useState<EnvKeyMap>({})
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(() => location.pathname === '/settings')
+
+  // Processing & cancellation state
+  const [isProcessing, setIsProcessing] = useState(false)
+  const [progress, setProgress] = useState({ processed: 0, total: 0, currentFile: '' })
+  const [bannerError, setBannerError] = useState<string | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+
+  // Detection state
+  const [results, setResults] = useState<ImageResult[]>([])
+  const lastDetectOptionsRef = useRef<{ objects: string[]; detectPrompt: string }>({
+    objects: ['person'],
+    detectPrompt: '',
+  })
+
+  // Caption state
   const [captionItems, setCaptionItems] = useState<CaptionItem[]>([])
   const [captionLength, setCaptionLength] = useState<'short' | 'normal' | 'long'>('short')
   const [captionPrompt, setCaptionPrompt] = useState<string>('')
 
-  const handleDetection = async (file: File, objects: string[], config: BackendConfig) => {
-    setIsProcessing(true)
-    setError(null)
-    try {
-      const detectionsAccum: Detection[] = []
-      const targetObjects = objects.length > 0 ? objects : ['object']
+  // Keep refs for safe unmount cleanup of object URLs
+  const resultsRef = useRef<ImageResult[]>([])
+  const captionsRef = useRef<CaptionItem[]>([])
+  resultsRef.current = results
+  captionsRef.current = captionItems
 
-      if (isMultimodalLLMMode(config.mode)) {
-        // Multimodal LLMs detect all classes in a single API call
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+      for (const r of resultsRef.current) URL.revokeObjectURL(r.previewUrl)
+      for (const c of captionsRef.current) URL.revokeObjectURL(c.previewUrl)
+    }
+  }, [])
+
+  // Sync /settings URL with drawer
+  useEffect(() => {
+    if (location.pathname === '/settings') {
+      setSettingsOpen(true)
+    }
+  }, [location.pathname])
+
+  // Fetch server-side provider env-key status
+  useEffect(() => {
+    let active = true
+    fetch('/api/providers')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && data.env_keys && typeof data.env_keys === 'object') {
+          setEnvKeys(data.env_keys as EnvKeyMap)
+        }
+      })
+      .catch(() => {
+        // Offline or dev server without API — gracefully ignore
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const openSettings = () => setSettingsOpen(true)
+  const closeSettings = () => {
+    setSettingsOpen(false)
+    if (location.pathname === '/settings') {
+      navigate('/', { replace: true })
+    }
+  }
+
+  const runSingleDetection = useCallback(
+    async (
+      file: File,
+      objects: string[],
+      detectPrompt: string,
+      activeConfig: BackendConfig,
+      signal?: AbortSignal,
+    ): Promise<Detection[]> => {
+      const targetObjects = objects.length > 0 ? objects : ['object']
+      const rawDetections: Array<Omit<Detection, 'id'>> = []
+
+      if (isMultimodalLLMMode(activeConfig.mode)) {
         const formData = new FormData()
         formData.append('image', file)
         for (const label of targetObjects) {
           formData.append('objects', label)
         }
-        appendBackendFormData(formData, config)
+        if (detectPrompt) {
+          formData.append('detect_prompt', detectPrompt)
+        }
+        appendBackendFormData(formData, activeConfig)
 
-        const response = await fetch('/api/detect', { method: 'POST', body: formData })
+        const response = await fetch('/api/detect', { method: 'POST', body: formData, signal })
         if (!response.ok) {
-          throw new Error(await parseErrorMessage(response, 'Detection failed'))
+          throw new Error(await parseApiError(response, 'Detection failed'))
         }
         const data = await response.json()
-        detectionsAccum.push(...data.detections)
+        rawDetections.push(...(data.detections || []))
       } else {
         for (const label of targetObjects) {
           const formData = new FormData()
           formData.append('image', file)
           formData.append('objects', label)
-          appendBackendFormData(formData, config)
+          if (detectPrompt) {
+            formData.append('detect_prompt', detectPrompt)
+          }
+          appendBackendFormData(formData, activeConfig)
 
-          const response = await fetch('/api/detect', { method: 'POST', body: formData })
+          const response = await fetch('/api/detect', { method: 'POST', body: formData, signal })
           if (!response.ok) {
-            throw new Error(await parseErrorMessage(response, 'Detection failed'))
+            throw new Error(await parseApiError(response, 'Detection failed'))
           }
           const data = await response.json()
-          detectionsAccum.push(...data.detections)
+          rawDetections.push(...(data.detections || []))
         }
       }
 
-      const previewUrl = URL.createObjectURL(file)
-      setResults((prev) => [...prev, { file, previewUrl, detections: detectionsAccum }])
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Error')
-    } finally {
-      setIsProcessing(false)
-    }
-  }
+      return rawDetections.map((det) => ({ ...det, id: createId() }))
+    },
+    [],
+  )
 
-  const handleCaption = async (file: File, config: BackendConfig) => {
-    setIsProcessing(true)
-    setError(null)
-    try {
+  const runSingleCaption = useCallback(
+    async (
+      file: File,
+      length: 'short' | 'normal' | 'long',
+      prompt: string,
+      activeConfig: BackendConfig,
+      signal?: AbortSignal,
+    ): Promise<string> => {
       const form = new FormData()
       form.append('image', file)
-      form.append('caption_length', captionLength)
-      if (captionPrompt.trim()) {
-        form.append('caption_prompt', captionPrompt.trim())
+      form.append('caption_length', length)
+      if (prompt.trim()) {
+        form.append('caption_prompt', prompt.trim())
       }
-      appendBackendFormData(form, config)
+      appendBackendFormData(form, activeConfig)
 
-      const res = await fetch('/api/caption', { method: 'POST', body: form })
+      const res = await fetch('/api/caption', { method: 'POST', body: form, signal })
       if (!res.ok) {
-        throw new Error(await parseErrorMessage(res, 'Caption failed'))
+        throw new Error(await parseApiError(res, 'Caption failed'))
       }
       const data = await res.json()
-      const previewUrl = URL.createObjectURL(file)
-      setCaptionItems((prev) => [...prev, { file, previewUrl, caption: data.caption || '' }])
-    } catch (err) {
-      setCaptionItems((prev) => [...prev, { file, previewUrl: URL.createObjectURL(file), caption: '' }])
-      setError(err instanceof Error ? err.message : 'Error')
+      return data.caption || ''
+    },
+    [],
+  )
+
+  const handleRunBatch = async (
+    files: File[],
+    options: { objects: string[]; detectPrompt: string },
+  ) => {
+    if (files.length === 0 || isProcessing) return
+
+    const activeConfig = loadBackendConfig()
+    setConfig(activeConfig)
+    lastDetectOptionsRef.current = options
+
+    const controller = new AbortController()
+    abortRef.current = controller
+    setIsProcessing(true)
+    setBannerError(null)
+    setProgress({ processed: 0, total: files.length, currentFile: files[0]?.name || '' })
+
+    let failures = 0
+    const modeAtStart = datasetType
+
+    try {
+      for (const [idx, file] of files.entries()) {
+        if (controller.signal.aborted) break
+        setProgress({ processed: idx, total: files.length, currentFile: file.name })
+
+        const previewUrl = URL.createObjectURL(file)
+        try {
+          if (modeAtStart === 'detect') {
+            const detections = await runSingleDetection(
+              file,
+              options.objects,
+              options.detectPrompt,
+              activeConfig,
+              controller.signal,
+            )
+            setResults((prev) => [
+              ...prev,
+              { id: createId(), file, previewUrl, detections, error: null },
+            ])
+          } else {
+            const caption = await runSingleCaption(
+              file,
+              captionLength,
+              captionPrompt,
+              activeConfig,
+              controller.signal,
+            )
+            setCaptionItems((prev) => [
+              ...prev,
+              { id: createId(), file, previewUrl, caption, error: null },
+            ])
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            URL.revokeObjectURL(previewUrl)
+            break
+          }
+          failures += 1
+          const message = err instanceof Error ? err.message : 'Request failed'
+          if (modeAtStart === 'detect') {
+            setResults((prev) => [
+              ...prev,
+              { id: createId(), file, previewUrl, detections: [], error: message },
+            ])
+          } else {
+            setCaptionItems((prev) => [
+              ...prev,
+              { id: createId(), file, previewUrl, caption: '', error: message },
+            ])
+          }
+        } finally {
+          setProgress({ processed: idx + 1, total: files.length, currentFile: file.name })
+        }
+      }
+
+      if (failures > 0) {
+        setBannerError(
+          `${failures} of ${files.length} image${files.length !== 1 ? 's' : ''} failed. Inspect the highlighted card${failures !== 1 ? 's' : ''} below to see details or retry.`,
+        )
+      }
     } finally {
+      abortRef.current = null
       setIsProcessing(false)
+      setProgress({ processed: 0, total: 0, currentFile: '' })
     }
   }
 
-  const downloadCaptionZip = async () => {
+  const handleCancelBatch = () => {
+    abortRef.current?.abort()
+  }
+
+  // Detection editing & retry handlers
+  const handleDeleteDetection = (imageId: string, detectionId: string) => {
+    setResults((prev) =>
+      prev.map((img) =>
+        img.id === imageId
+          ? { ...img, detections: img.detections.filter((d) => d.id !== detectionId) }
+          : img,
+      ),
+    )
+  }
+
+  const handleUpdateDetectionLabel = (imageId: string, detectionId: string, newLabel: string) => {
+    setResults((prev) =>
+      prev.map((img) =>
+        img.id === imageId
+          ? {
+              ...img,
+              detections: img.detections.map((d) =>
+                d.id === detectionId ? { ...d, label: newLabel } : d,
+              ),
+            }
+          : img,
+      ),
+    )
+  }
+
+  const handleAddDetection = (imageId: string, detection: Detection) => {
+    setResults((prev) =>
+      prev.map((img) =>
+        img.id === imageId ? { ...img, detections: [...img.detections, detection] } : img,
+      ),
+    )
+  }
+
+  const handleRemoveDetectionImage = (imageId: string) => {
+    setResults((prev) => {
+      const target = prev.find((r) => r.id === imageId)
+      if (target) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((r) => r.id !== imageId)
+    })
+  }
+
+  const handleRetryDetectionImage = async (imageId: string) => {
+    const target = results.find((r) => r.id === imageId)
+    if (!target) return
+    const activeConfig = loadBackendConfig()
+    setResults((prev) =>
+      prev.map((img) => (img.id === imageId ? { ...img, isRetrying: true, error: null } : img)),
+    )
     try {
-      const form = new FormData()
-      form.append('export_format', 'caption')
-      form.append('caption_length', captionLength)
-      if (captionPrompt.trim()) {
-        form.append('caption_prompt', captionPrompt.trim())
-      }
-      appendBackendFormData(form, loadBackendConfig())
-      form.append('annotations', JSON.stringify({}))
-      const precomputed: Record<string, string> = {}
-      for (const it of captionItems) {
-        precomputed[it.file.name] = it.caption
-        form.append('images', it.file, it.file.name)
-      }
-      form.append('captions', JSON.stringify(precomputed))
-      const res = await fetch('/api/export', { method: 'POST', body: form })
-      if (!res.ok) throw new Error(await parseErrorMessage(res, 'Export failed'))
-      const blob = await res.blob()
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = 'dataset.zip'
-      a.click()
+      const detections = await runSingleDetection(
+        target.file,
+        lastDetectOptionsRef.current.objects,
+        lastDetectOptionsRef.current.detectPrompt,
+        activeConfig,
+      )
+      setResults((prev) =>
+        prev.map((img) =>
+          img.id === imageId ? { ...img, detections, error: null, isRetrying: false } : img,
+        ),
+      )
     } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error(err)
-      alert('Export failed. Please try again.')
+      const message = err instanceof Error ? err.message : 'Detection failed'
+      setResults((prev) =>
+        prev.map((img) =>
+          img.id === imageId ? { ...img, error: message, isRetrying: false } : img,
+        ),
+      )
     }
   }
+
+  const handleClearDetections = () => {
+    setResults((prev) => {
+      for (const r of prev) URL.revokeObjectURL(r.previewUrl)
+      return []
+    })
+    setBannerError(null)
+  }
+
+  // Caption editing & retry handlers
+  const handleUpdateCaption = (id: string, caption: string) => {
+    setCaptionItems((prev) => prev.map((it) => (it.id === id ? { ...it, caption } : it)))
+  }
+
+  const handleRemoveCaptionItem = (id: string) => {
+    setCaptionItems((prev) => {
+      const target = prev.find((it) => it.id === id)
+      if (target) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((it) => it.id !== id)
+    })
+  }
+
+  const handleRetryCaptionItem = async (id: string) => {
+    const target = captionItems.find((it) => it.id === id)
+    if (!target) return
+    const activeConfig = loadBackendConfig()
+    setCaptionItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, isRetrying: true, error: null } : it)),
+    )
+    try {
+      const caption = await runSingleCaption(target.file, captionLength, captionPrompt, activeConfig)
+      setCaptionItems((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, caption, error: null, isRetrying: false } : it)),
+      )
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Caption failed'
+      setCaptionItems((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, error: message, isRetrying: false } : it)),
+      )
+    }
+  }
+
+  const handleClearCaptions = () => {
+    setCaptionItems((prev) => {
+      for (const c of prev) URL.revokeObjectURL(c.previewUrl)
+      return []
+    })
+    setBannerError(null)
+  }
+
+  const preset = PROVIDER_PRESETS[config.mode]
+  const configReady = isBackendConfigValid(config, envKeys)
 
   return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white transition-colors">
-      {/* Header */}
-      <header className="flex justify-between items-center p-6 border-b border-gray-200 dark:border-gray-700">
-        <div>
-          <h1 className="text-3xl font-bold flex items-center gap-3">
-            <img src={logo} alt="MoonLabel" className="w-15 h-15" />
-            MoonLabel
-          </h1>
-        </div>
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-0 rounded-lg overflow-hidden border border-gray-300 dark:border-gray-700">
-            <button
-              onClick={() => setDatasetType('detect')}
-              className={`px-3 py-2 text-sm ${
-                datasetType === 'detect'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-gray-200 dark:bg-gray-800 text-gray-800 dark:text-gray-200'
-              }`}
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
+      {/* Compact Sticky Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/85 dark:bg-slate-950/85 backdrop-blur-md">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+          {/* Brand */}
+          <div className="flex items-center gap-2.5">
+            <img src={logo} alt="MoonLabel logo" className="w-9 h-9 shrink-0" />
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white leading-none">
+                MoonLabel
+              </h1>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 hidden sm:block">
+                Object Detection &amp; Image Caption Studio
+              </p>
+            </div>
+          </div>
+
+          {/* Right Controls */}
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            {/* Mode Switcher */}
+            <div
+              role="tablist"
+              aria-label="Dataset mode"
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
             >
-              Detection
+              <button
+                type="button"
+                role="tab"
+                aria-selected={datasetType === 'detect'}
+                disabled={isProcessing}
+                onClick={() => setDatasetType('detect')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer disabled:cursor-not-allowed ${
+                  datasetType === 'detect'
+                    ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                Detection
+                {results.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">
+                    {results.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={datasetType === 'caption'}
+                disabled={isProcessing}
+                onClick={() => setDatasetType('caption')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer disabled:cursor-not-allowed ${
+                  datasetType === 'caption'
+                    ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Caption
+                {captionItems.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">
+                    {captionItems.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* Settings button with status dot */}
+            <button
+              type="button"
+              onClick={openSettings}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${configReady ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                aria-hidden="true"
+              />
+              <Settings2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{preset.shortLabel}</span>
+              <span className="sm:hidden">Settings</span>
             </button>
+
+            {/* Theme toggle */}
             <button
-              onClick={() => setDatasetType('caption')}
-              className={`px-3 py-2 text-sm ${
-                datasetType === 'caption'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-gray-200 dark:bg-gray-800 text-gray-800 dark:text-gray-200'
-              }`}
+              type="button"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
             >
-              Caption
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
           </div>
-          <button
-            onClick={toggleTheme}
-            className="p-2 rounded-lg bg-gray-200 dark:bg-gray-800 hover:bg-gray-300 dark:hover:bg-gray-700 transition-colors"
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-          >
-            {theme === 'dark' ? '☀️' : '🌙'}
-          </button>
-          <button
-            onClick={() => navigate('/settings')}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gray-200 dark:bg-gray-800 hover:bg-gray-300 dark:hover:bg-gray-700 transition-colors"
-          >
-            ⚙️ Settings
-          </button>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="px-6 pb-6 pt-6">
-        <div className="max-w-4xl mx-auto">
-          {datasetType === 'detect' ? (
-            <UploadArea variant="detect" onDetection={handleDetection} isProcessing={isProcessing} />
-          ) : (
-            <UploadArea
-              variant="caption"
-              onCaption={handleCaption}
-              isProcessing={isProcessing}
-              actionLabel="Generate Captions"
-              extraControls={
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <label className="text-sm font-medium">Length:</label>
-                    <select
-                      value={captionLength}
-                      onChange={(e) => setCaptionLength(e.target.value as 'short' | 'normal' | 'long')}
-                      className="px-2 py-2 bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
-                      title="Caption length"
-                    >
-                      <option value="short">Short</option>
-                      <option value="normal">Normal</option>
-                      <option value="long">Long</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium mb-1">
-                      Custom Caption Prompt <span className="text-gray-500 font-normal">(optional)</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={captionPrompt}
-                      onChange={(e) => setCaptionPrompt(e.target.value)}
-                      placeholder="Leave empty to use length preset, or enter a custom prompt..."
-                      className="w-full px-3 py-2 bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:border-blue-400 text-sm text-gray-900 dark:text-white"
-                    />
-                  </div>
-                </div>
-              }
-            />
-          )}
-
-          {error && (
-            <div className="mt-6 p-4 bg-red-100 dark:bg-red-900/50 border border-red-300 dark:border-red-700 rounded-lg">
-              <p className="text-red-800 dark:text-red-200">Error: {error}</p>
-            </div>
-          )}
-
-          {datasetType === 'detect' ? (
-            results.length > 0 ? <ResultsPanel results={results} /> : null
-          ) : (
-            <div className="mt-6 space-y-4">
-              {captionItems.length > 0 && (
-                <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg">
-                  <div className="divide-y divide-gray-200 dark:divide-gray-700">
-                    {captionItems.map((it, idx) => (
-                      <div key={idx} className="flex flex-col md:flex-row items-start gap-4 p-4">
-                        <img
-                          src={it.previewUrl}
-                          alt={`cap-${idx}`}
-                          className="w-full md:w-56 h-40 object-cover rounded"
-                        />
-                        <div className="flex-1 w-full">
-                          <div className="w-full min-h-24 bg-gray-50 dark:bg-gray-700/40 border border-gray-200 dark:border-gray-600 rounded-md p-3 text-sm whitespace-pre-wrap">
-                            {it.caption || '—'}
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {captionItems.length > 0 && (
-                <div className="flex justify-end">
-                  <button
-                    onClick={downloadCaptionZip}
-                    className="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 text-white"
+      {/* Main Workspace */}
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
+        <UploadArea
+          variant={datasetType}
+          config={config}
+          envKeys={envKeys}
+          onOpenSettings={openSettings}
+          isProcessing={isProcessing}
+          progress={progress}
+          onRunBatch={handleRunBatch}
+          onCancelBatch={handleCancelBatch}
+          actionLabel={datasetType === 'detect' ? 'Detect Objects' : 'Generate Captions'}
+          extraControls={
+            datasetType === 'caption' ? (
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="caption-length-select"
+                    className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5"
                   >
-                    📦 Download CAPTION
-                  </button>
+                    Caption Length
+                  </label>
+                  <select
+                    id="caption-length-select"
+                    value={captionLength}
+                    disabled={isProcessing}
+                    onChange={(e) => setCaptionLength(e.target.value as 'short' | 'normal' | 'long')}
+                    className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 disabled:opacity-60"
+                  >
+                    <option value="short">Short (concise 1 sentence)</option>
+                    <option value="normal">Normal (balanced description)</option>
+                    <option value="long">Long (detailed scene description)</option>
+                  </select>
                 </div>
-              )}
+                <div>
+                  <label
+                    htmlFor="caption-prompt-input"
+                    className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5"
+                  >
+                    Custom Prompt <span className="text-xs font-normal text-slate-500 dark:text-slate-400">(optional)</span>
+                  </label>
+                  <textarea
+                    id="caption-prompt-input"
+                    rows={2}
+                    value={captionPrompt}
+                    disabled={isProcessing}
+                    onChange={(e) => setCaptionPrompt(e.target.value)}
+                    placeholder="Leave empty to use length preset, or specify a custom instruction..."
+                    className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 resize-none disabled:opacity-60"
+                  />
+                </div>
+              </div>
+            ) : undefined
+          }
+        />
+
+        {/* Batch Summary Alert */}
+        {bannerError && (
+          <div className="mt-5 flex items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-sm text-rose-800 dark:text-rose-200">
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{bannerError}</span>
             </div>
-          )}
-        </div>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              aria-label="Dismiss error"
+              className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-500/20 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Active Mode Results */}
+        {datasetType === 'detect' ? (
+          results.length > 0 && (
+            <ResultsPanel
+              results={results}
+              onDeleteDetection={handleDeleteDetection}
+              onUpdateDetectionLabel={handleUpdateDetectionLabel}
+              onAddDetection={handleAddDetection}
+              onRemoveImage={handleRemoveDetectionImage}
+              onRetryImage={handleRetryDetectionImage}
+              onClearAll={handleClearDetections}
+            />
+          )
+        ) : (
+          captionItems.length > 0 && (
+            <CaptionPanel
+              items={captionItems}
+              captionLength={captionLength}
+              captionPrompt={captionPrompt}
+              config={config}
+              onUpdateCaption={handleUpdateCaption}
+              onRetryItem={handleRetryCaptionItem}
+              onRemoveItem={handleRemoveCaptionItem}
+              onClearAll={handleClearCaptions}
+            />
+          )
+        )}
       </main>
+
+      {/* Slide-over Settings Drawer (preserves Home state!) */}
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={closeSettings}
+        envKeys={envKeys}
+        onConfigSaved={(saved) => setConfig(saved)}
+      />
     </div>
   )
 }
