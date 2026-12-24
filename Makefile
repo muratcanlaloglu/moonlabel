@@ -1,7 +1,7 @@
 .PHONY: ui-build ui-embed release
 
 ui-build:
-	cd ui && npm ci && npm run build
+	cd ui && npm install && npm run build
 
 ui-embed:
 	/usr/bin/python3 scripts/embed_ui.py

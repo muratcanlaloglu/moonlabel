@@ -6,6 +6,7 @@
   <p>
     <a href="https://pypi.org/project/moonlabel/"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fpypi.org%2Fpypi%2Fmoonlabel%2Fjson&amp;query=%24.info.version&amp;logo=pypi&amp;label=pypi" alt="PyPI version"></a>
     <a href="https://pepy.tech/projects/moonlabel"><img src="https://static.pepy.tech/personalized-badge/moonlabel?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads"></a>
+    <a href="https://github.com/muratcanlaloglu/moonlabel/actions/workflows/ci.yml"><img src="https://github.com/muratcanlaloglu/moonlabel/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   </p>
 </div>
 
@@ -256,13 +257,15 @@ export MOONDREAM_DEVICE=cpu
 
 ```
 moonlabel/
-├── src/moonlabel/             # Python package (library + server)
+├── src/moonlabel/             # Python package (library + CLI + server)
 │   ├── backends.py            # Multimodal LLM backends (OpenAI, Gemini, Anthropic, Ollama, OpenRouter, Custom)
-│   ├── dataset.py             # create_dataset API
+│   ├── cli.py                 # moonlabel CLI (detect, caption, ui)
+│   ├── dataset.py             # create_dataset API (parallel workers, resume, train/val split)
+│   ├── exporters.py           # Unified YOLO / COCO / VOC / Caption exporters & importers
 │   ├── infer.py               # Moondream wrapper (cloud/station/local) + re-exports
 │   ├── types.py               # shared types
-│   ├── utils.py               # helpers
-│   ├── yolo.py                # YOLO label writer
+│   ├── utils.py               # EXIF normalization, file discovery, and helpers
+│   ├── yolo.py                # YOLO label & data.yaml writer
 │   ├── coco.py                # COCO writer
 │   ├── voc.py                 # Pascal VOC XML writer
 │   └── server/                # FastAPI app + static assets
@@ -271,6 +274,7 @@ moonlabel/
 │       └── static/            # embedded UI build (no npm for users)
 ├── ui/                        # Frontend source (for maintainers)
 │   └── dist/                  # Built files to embed
+├── .github/workflows/ci.yml   # Python test matrix + UI lint/build CI
 ├── scripts/embed_ui.py        # Copies ui/dist → src/moonlabel/server/static
 ├── Makefile                   # make ui-build, ui-embed, release
 └── pyproject.toml
