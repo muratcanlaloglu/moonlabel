@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moonlabel"
-version = "0.3.1"
+version = "0.4.0"
 description = "Create object-detection (YOLO, COCO, VOC) and image-caption datasets using Multimodal LLMs and Moondream"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,12 +12,14 @@ license = "Apache-2.0"
 authors = [{ name = "Muratcan Laloğlu" }]
 
 dependencies = [
-  "moondream",
   "Pillow",
   "tqdm>=4.66.0",
 ]
 
 [project.optional-dependencies]
+moondream = [
+  "moondream",
+]
 local = [
   "transformers>=4.40.0",
   "torch>=2.2.0",
@@ -27,6 +29,10 @@ local = [
   "pyvips",
 ]
 ui = [
+  "fastapi[standard]",
+]
+all = [
+  "moondream",
   "fastapi[standard]",
 ]
 
@@ -47,6 +53,5 @@ where = ["src"]
 ]
 
 [project.scripts]
+moonlabel = "moonlabel.cli:main"
 moonlabel-ui = "moonlabel.server.cli:main"
-
-

@@ -64,6 +64,7 @@ export default function ResultsPanel({
 }: ResultsPanelProps) {
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null)
   const [exportFormat, setExportFormat] = useState<'yolo' | 'voc' | 'coco'>('yolo')
+  const [valSplit, setValSplit] = useState<number>(0)
   const [isExporting, setIsExporting] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
   const [hiddenLabels, setHiddenLabels] = useState<Set<string>>(new Set())
@@ -245,6 +246,9 @@ export default function ResultsPanel({
 
       form.append('annotations', JSON.stringify(annMap))
       form.append('classes', JSON.stringify(uniqueLabels))
+      if (valSplit > 0) {
+        form.append('val_split', String(valSplit))
+      }
 
       const res = await fetch('/api/export', { method: 'POST', body: form })
       if (!res.ok) {
@@ -296,6 +300,22 @@ export default function ResultsPanel({
               <option value="yolo">YOLO (.txt + data.yaml)</option>
               <option value="coco">COCO (instances.json)</option>
               <option value="voc">Pascal VOC (.xml)</option>
+            </select>
+
+            <label htmlFor="export-split-select" className="sr-only">
+              Train/Validation split
+            </label>
+            <select
+              id="export-split-select"
+              value={valSplit}
+              onChange={(e) => setValSplit(Number(e.target.value))}
+              className="px-2.5 py-2 rounded-lg text-sm font-medium bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              title="Optional train/val split"
+            >
+              <option value={0}>No split</option>
+              <option value={0.1}>90 / 10 split</option>
+              <option value={0.15}>85 / 15 split</option>
+              <option value={0.2}>80 / 20 split</option>
             </select>
 
             <button

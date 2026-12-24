@@ -2,7 +2,10 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   AlertCircle,
+  CheckCircle2,
   FileText,
+  FolderUp,
+  Loader2,
   Moon,
   Scan,
   Settings2,
@@ -32,6 +35,28 @@ import {
 } from '../utils/backendConfig'
 import { parseApiError } from '../utils/download'
 
+interface ImportedDatasetPayload {
+  mode: 'detect' | 'caption' | null
+  format?: string | null
+  items: Array<{
+    filename: string
+    mime: string
+    image_b64: string
+    detections?: Array<Omit<Detection, 'id'>>
+    caption?: string
+  }>
+}
+
+function base64ToFile(b64: string, filename: string, mime: string): File {
+  const binary = atob(b64)
+  const len = binary.length
+  const bytes = new Uint8Array(len)
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return new File([bytes], filename, { type: mime || 'image/jpeg' })
+}
+
 export default function Home() {
   const location = useLocation()
   const navigate = useNavigate()
@@ -44,9 +69,12 @@ export default function Home() {
 
   // Processing & cancellation state
   const [isProcessing, setIsProcessing] = useState(false)
+  const [isImporting, setIsImporting] = useState(false)
   const [progress, setProgress] = useState({ processed: 0, total: 0, currentFile: '' })
   const [bannerError, setBannerError] = useState<string | null>(null)
+  const [bannerInfo, setBannerInfo] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const importInputRef = useRef<HTMLInputElement | null>(null)
 
   // Detection state
   const [results, setResults] = useState<ImageResult[]>([])
@@ -81,7 +109,36 @@ export default function Home() {
     }
   }, [location.pathname])
 
-  // Fetch server-side provider env-key status
+  const applyImportedDataset = useCallback((payload: ImportedDatasetPayload, sourceLabel: string) => {
+    if (!payload.mode || !Array.isArray(payload.items) || payload.items.length === 0) return
+
+    if (payload.mode === 'detect') {
+      const nextResults: ImageResult[] = payload.items.map((item) => {
+        const file = base64ToFile(item.image_b64, item.filename, item.mime)
+        const previewUrl = URL.createObjectURL(file)
+        const detections: Detection[] = (item.detections || []).map((det) => ({
+          ...det,
+          id: createId(),
+        }))
+        return { id: createId(), file, previewUrl, detections, error: null }
+      })
+      setResults((prev) => [...prev, ...nextResults])
+      setDatasetType('detect')
+      const fmt = (payload.format || 'dataset').toUpperCase()
+      setBannerInfo(`Imported ${nextResults.length} image${nextResults.length !== 1 ? 's' : ''} (${fmt}) from ${sourceLabel}.`)
+    } else {
+      const nextCaptions: CaptionItem[] = payload.items.map((item) => {
+        const file = base64ToFile(item.image_b64, item.filename, item.mime)
+        const previewUrl = URL.createObjectURL(file)
+        return { id: createId(), file, previewUrl, caption: item.caption || '', error: null }
+      })
+      setCaptionItems((prev) => [...prev, ...nextCaptions])
+      setDatasetType('caption')
+      setBannerInfo(`Imported ${nextCaptions.length} captioned image${nextCaptions.length !== 1 ? 's' : ''} from ${sourceLabel}.`)
+    }
+  }, [])
+
+  // Fetch server-side provider env-key status & optional initial dataset (--dataset)
   useEffect(() => {
     let active = true
     fetch('/api/providers')
@@ -94,10 +151,46 @@ export default function Home() {
       .catch(() => {
         // Offline or dev server without API — gracefully ignore
       })
+
+    fetch('/api/initial-dataset')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && data.mode && Array.isArray(data.items) && data.items.length > 0) {
+          applyImportedDataset(data as ImportedDatasetPayload, 'local dataset folder')
+        }
+      })
+      .catch(() => {
+        // Ignore when no initial dataset is configured
+      })
+
     return () => {
       active = false
     }
-  }, [])
+  }, [applyImportedDataset])
+
+  const handleImportZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+
+    setIsImporting(true)
+    setBannerError(null)
+    setBannerInfo(null)
+    try {
+      const form = new FormData()
+      form.append('archive', file)
+      const res = await fetch('/api/import', { method: 'POST', body: form })
+      if (!res.ok) {
+        throw new Error(await parseApiError(res, 'Import failed'))
+      }
+      const data = (await res.json()) as ImportedDatasetPayload
+      applyImportedDataset(data, file.name)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to import dataset ZIP')
+    } finally {
+      setIsImporting(false)
+    }
+  }
 
   const openSettings = () => setSettingsOpen(true)
   const closeSettings = () => {
@@ -466,6 +559,25 @@ export default function Home() {
               </button>
             </div>
 
+            {/* Import existing dataset ZIP */}
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              onChange={handleImportZip}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={isProcessing || isImporting}
+              onClick={() => importInputRef.current?.click()}
+              title="Import existing YOLO, COCO, VOC, or Caption ZIP for review"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {isImporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderUp className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">Import ZIP</span>
+            </button>
+
             {/* Settings button with status dot */}
             <button
               type="button"
@@ -550,6 +662,24 @@ export default function Home() {
             ) : undefined
           }
         />
+
+        {/* Info Banner (e.g. dataset imported) */}
+        {bannerInfo && (
+          <div className="mt-5 flex items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-sm text-emerald-800 dark:text-emerald-200">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{bannerInfo}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBannerInfo(null)}
+              aria-label="Dismiss notification"
+              className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* Batch Summary Alert */}
         {bannerError && (

@@ -1,22 +1,52 @@
-from pathlib import Path
+from __future__ import annotations
+
+from collections import OrderedDict
+import hashlib
 import importlib.util
-import io
 import json
-import zipfile
 import os
+from pathlib import Path
 from importlib.resources import files as resource_files
 from tempfile import NamedTemporaryFile
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.staticfiles import StaticFiles
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from ..backends import PROVIDER_DEFAULTS, VisionBackend, create_backend
+from ..exporters import (
+    build_dataset_zip,
+    import_dataset_from_dir,
+    import_dataset_from_zip,
+)
+from ..utils import load_image_normalized
 
 
-app = FastAPI()
+app = FastAPI(title="MoonLabel Server")
+
+_ORIG_CREATE_BACKEND = create_backend
+_BACKEND_CACHE: OrderedDict[Tuple[str, ...], VisionBackend] = OrderedDict()
+_BACKEND_CACHE_MAX = 16
+
+
+def _cache_key(
+    provider: Optional[str],
+    model: Optional[str],
+    api_key: Optional[str],
+    base_url: Optional[str],
+    station_endpoint: Optional[str],
+) -> Tuple[str, ...]:
+    key_hash = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16] if api_key else ""
+    return (
+        (provider or "").strip().lower(),
+        (model or "").strip(),
+        key_hash,
+        (base_url or "").strip(),
+        (station_endpoint or "").strip(),
+    )
 
 
 def _build_backend(
@@ -27,8 +57,15 @@ def _build_backend(
     base_url: Optional[str] = None,
     station_endpoint: Optional[str] = None,
 ) -> VisionBackend:
+    # Bypass cache when create_backend is monkeypatched in tests
+    use_cache = create_backend is _ORIG_CREATE_BACKEND
+    ckey = _cache_key(provider, model, api_key, base_url, station_endpoint)
+    if use_cache and ckey in _BACKEND_CACHE:
+        _BACKEND_CACHE.move_to_end(ckey)
+        return _BACKEND_CACHE[ckey]
+
     try:
-        return create_backend(
+        instance = create_backend(
             provider=provider or None,
             model=model or None,
             api_key=api_key or None,
@@ -40,6 +77,12 @@ def _build_backend(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+    if use_cache:
+        _BACKEND_CACHE[ckey] = instance
+        if len(_BACKEND_CACHE) > _BACKEND_CACHE_MAX:
+            _BACKEND_CACHE.popitem(last=False)
+    return instance
+
 
 @app.get("/api/providers")
 async def list_providers():
@@ -48,6 +91,36 @@ async def list_providers():
         for name, info in PROVIDER_DEFAULTS.items()
     }
     return {"providers": PROVIDER_DEFAULTS, "env_keys": env_keys}
+
+
+@app.get("/api/initial-dataset")
+async def get_initial_dataset():
+    dataset_dir = os.environ.get("MOONLABEL_DATASET_DIR", "").strip()
+    if not dataset_dir:
+        return {"mode": None, "format": None, "items": []}
+    try:
+        return await run_in_threadpool(import_dataset_from_dir, dataset_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load dataset directory: {exc}")
+
+
+@app.post("/api/import")
+async def import_dataset(archive: UploadFile = File(...)):
+    try:
+        raw = await archive.read()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to read uploaded archive: {exc}")
+
+    try:
+        return await run_in_threadpool(import_dataset_from_zip, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid dataset archive: {exc}")
 
 
 @app.post("/api/test-connection")
@@ -61,17 +134,20 @@ async def test_connection(
 ):
     resolved_provider = (provider or "moondream").strip().lower()
 
-    # For local Moondream HF mode, verify optional dependencies without triggering a multi-GB weight download
     if resolved_provider == "moondream" and mode == "local":
         missing = [pkg for pkg in ("torch", "transformers") if importlib.util.find_spec(pkg) is None]
         if missing:
             raise HTTPException(
                 status_code=400,
-                detail=f"Local Hugging Face mode requires optional packages ({', '.join(missing)}). Install with: pip install 'moonlabel[local]'",
+                detail=(
+                    f"Local Hugging Face mode requires optional packages ({', '.join(missing)}). "
+                    "Install with: pip install 'moonlabel[local]'"
+                ),
             )
         return {"ok": True, "message": "Local Hugging Face dependencies are installed and ready."}
 
-    backend = _build_backend(
+    backend = await run_in_threadpool(
+        _build_backend,
         provider=provider,
         model=model,
         api_key=api_key,
@@ -85,7 +161,9 @@ async def test_connection(
 
     try:
         prompt = None if resolved_provider == "moondream" else "Reply with OK."
-        _, reply = backend.caption(str(tmp_path), length="short", prompt=prompt)
+        _, reply = await run_in_threadpool(
+            lambda: backend.caption(str(tmp_path), length="short", prompt=prompt)
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Connection test failed: {exc}")
     finally:
@@ -122,7 +200,8 @@ async def caption(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to read image file: {exc}")
 
-    infer = _build_backend(
+    infer = await run_in_threadpool(
+        _build_backend,
         provider=provider,
         model=model,
         api_key=api_key,
@@ -130,10 +209,12 @@ async def caption(
         station_endpoint=station_endpoint,
     )
     try:
-        _, cap = infer.caption(
-            str(tmp_path),
-            length=caption_length or "short",
-            prompt=caption_prompt or None,
+        _, cap = await run_in_threadpool(
+            lambda: infer.caption(
+                str(tmp_path),
+                length=caption_length or "short",
+                prompt=caption_prompt or None,
+            )
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Caption inference failed: {exc}")
@@ -174,7 +255,8 @@ async def detect(
     if not object_list:
         object_list = ["object"]
 
-    detector = _build_backend(
+    detector = await run_in_threadpool(
+        _build_backend,
         provider=provider,
         model=model,
         api_key=api_key,
@@ -182,14 +264,15 @@ async def detect(
         station_endpoint=station_endpoint,
     )
 
-    detections = []
-    try:
+    def _run_detect() -> List[Dict[str, Any]]:
+        collected: List[Dict[str, Any]] = []
         if detector.supports_multi_object_detect:
-            _, detections = detector.detect(
+            _, dets_raw = detector.detect(
                 str(tmp_path),
                 object_list,
                 prompt=detect_prompt or None,
             )
+            collected.extend(dets_raw)
         else:
             for obj in object_list:
                 _, dets_raw = detector.detect(
@@ -201,7 +284,11 @@ async def detect(
                     item = dict(det)
                     if not item.get("label"):
                         item["label"] = obj
-                    detections.append(item)
+                    collected.append(item)
+        return collected
+
+    try:
+        detections = await run_in_threadpool(_run_detect)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Detection inference failed: {exc}")
     finally:
@@ -237,9 +324,9 @@ async def detect(
 @app.post("/api/export")
 async def export_dataset(
     export_format: str = Form(...),  # 'yolo' | 'voc' | 'coco' | 'caption'
-    annotations: str | None = Form(None),  # JSON: { filename: [...]} (ignored for caption)
-    classes: str | None = Form(None),  # JSON: ["class1", ...] (ignored for caption)
-    captions: str | None = Form(None),  # Optional pre-generated JSON: { filename: "caption" }
+    annotations: str | None = Form(None),
+    classes: str | None = Form(None),
+    captions: str | None = Form(None),
     images: list[UploadFile] = File(...),
     api_key: Optional[str] = Form(None),
     station_endpoint: Optional[str] = Form(None),
@@ -248,12 +335,15 @@ async def export_dataset(
     model: Optional[str] = Form(None),
     base_url: Optional[str] = Form(None),
     caption_prompt: Optional[str] = Form(None),
+    val_split: float = Form(0.0),
+    seed: int = Form(42),
 ):
-    # Validate format
     if export_format not in {"yolo", "voc", "coco", "caption"}:
         raise HTTPException(status_code=400, detail="Invalid export_format; expected yolo|voc|coco|caption")
 
-    # Parse annotations unless caption export
+    if not (0.0 <= val_split < 1.0):
+        raise HTTPException(status_code=400, detail="val_split must be between 0.0 and < 1.0")
+
     if export_format != "caption":
         try:
             ann_map = json.loads(annotations or "{}")
@@ -264,7 +354,7 @@ async def export_dataset(
     else:
         ann_map = {}
 
-    precomputed_captions: dict[str, str] = {}
+    precomputed_captions: Dict[str, str] = {}
     if export_format == "caption" and captions:
         try:
             parsed_caps = json.loads(captions)
@@ -283,8 +373,7 @@ async def export_dataset(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid classes JSON: {exc}")
         else:
-            # derive from annotations order of first occurrence
-            seen = []
+            seen: List[str] = []
             for v in ann_map.values():
                 if isinstance(v, list):
                     for det in v:
@@ -295,195 +384,63 @@ async def export_dataset(
     else:
         class_list = []
 
-    label_to_index = {lbl: idx for idx, lbl in enumerate(class_list)}
-
-    # Load images into memory, capture sizes
-    image_blobs: dict[str, bytes] = {}
-    image_sizes: dict[str, tuple[int, int]] = {}
+    image_blobs: Dict[str, bytes] = {}
+    image_sizes: Dict[str, Tuple[int, int]] = {}
     for up in images:
         fname = up.filename or "image.jpg"
         content = await up.read()
         image_blobs[fname] = content
         try:
-            with Image.open(io.BytesIO(content)) as im:
-                image_sizes[fname] = (im.width, im.height)
+            im = load_image_normalized(content)
+            image_sizes[fname] = (im.width, im.height)
         except Exception:
             image_sizes[fname] = (0, 0)
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # Always include images
-        for name, blob in image_blobs.items():
-            zf.writestr(f"images/{name}", blob)
+    caption_fn = None
+    if export_format == "caption" and any(name not in precomputed_captions for name in image_blobs):
+        infer = await run_in_threadpool(
+            _build_backend,
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            station_endpoint=station_endpoint,
+        )
 
-        if export_format == "yolo":
-            # labels/*.txt using normalized values directly
-            for name, dets in ann_map.items():
-                base = Path(name).with_suffix("").name
-                if not isinstance(dets, list):
-                    continue
-                lines = []
-                for det in dets:
-                    try:
-                        cls_id = label_to_index.get(str(det.get("label", "object")), 0)
-                        xc = float(det.get("x_center"))
-                        yc = float(det.get("y_center"))
-                        w = float(det.get("width"))
-                        h = float(det.get("height"))
-                        lines.append(f"{cls_id} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}")
-                    except Exception:
-                        continue
-                zf.writestr(f"labels/{base}.txt", "\n".join(lines))
-
-            # data.yaml
-            yaml_lines = [
-                "path: .",
-                "train: images",
-                "val: images",
-                "test: images",
-                "",
-                "names:",
-                *[f"  {idx}: {name}" for idx, name in enumerate(class_list)],
-            ]
-            zf.writestr("data.yaml", "\n".join(yaml_lines))
-
-        elif export_format == "voc":
-            # annotations/*.xml using pixel coordinates
-            for name, dets in ann_map.items():
-                base = Path(name).with_suffix("").name
-                w, h = image_sizes.get(name, (0, 0))
-                depth = 3
-                parts = [
-                    '<?xml version="1.0" encoding="utf-8"?>',
-                    "<annotation>",
-                    "<folder>annotations</folder>",
-                    f"<filename>{name}</filename>",
-                    "<size>",
-                    f"<width>{w}</width>",
-                    f"<height>{h}</height>",
-                    f"<depth>{depth}</depth>",
-                    "</size>",
-                    "<segmented>0</segmented>",
-                ]
-                if isinstance(dets, list) and w > 0 and h > 0:
-                    for det in dets:
-                        try:
-                            lbl = str(det.get("label", "object"))
-                            x0 = max(0.0, min((float(det["x_center"]) - float(det["width"]) / 2) * w, w))
-                            y0 = max(0.0, min((float(det["y_center"]) - float(det["height"]) / 2) * h, h))
-                            x1 = max(0.0, min((float(det["x_center"]) + float(det["width"]) / 2) * w, w))
-                            y1 = max(0.0, min((float(det["y_center"]) + float(det["height"]) / 2) * h, h))
-                            xmin = max(0, min(w - 1, int(min(x0, x1))))
-                            ymin = max(0, min(h - 1, int(min(y0, y1))))
-                            xmax = max(1, min(w, int(max(x0, x1))))
-                            ymax = max(1, min(h, int(max(y0, y1))))
-                            if xmax <= xmin or ymax <= ymin:
-                                continue
-                            parts += [
-                                "<object>",
-                                f"<name>{lbl}</name>",
-                                "<pose>Unspecified</pose>",
-                                "<truncated>0</truncated>",
-                                "<difficult>0</difficult>",
-                                "<bndbox>",
-                                f"<xmin>{xmin}</xmin>",
-                                f"<ymin>{ymin}</ymin>",
-                                f"<xmax>{xmax}</xmax>",
-                                f"<ymax>{ymax}</ymax>",
-                                "</bndbox>",
-                                "</object>",
-                            ]
-                        except Exception:
-                            continue
-                parts.append("</annotation>")
-                zf.writestr(f"annotations/{base}.xml", "".join(parts))
-
-        elif export_format == "coco":  # coco
-            images_json: list[dict] = []
-            annotations_json: list[dict] = []
-            next_image_id = 1
-            next_ann_id = 1
-            for name, blob in image_blobs.items():
-                w, h = image_sizes.get(name, (0, 0))
-                img_id = next_image_id
-                next_image_id += 1
-                images_json.append({"id": img_id, "file_name": name, "width": w, "height": h})
-                dets = ann_map.get(name, [])
-                if isinstance(dets, list) and w > 0 and h > 0:
-                    for det in dets:
-                        try:
-                            x0 = max(0.0, min((float(det["x_center"]) - float(det["width"]) / 2) * w, w))
-                            y0 = max(0.0, min((float(det["y_center"]) - float(det["height"]) / 2) * h, h))
-                            x1 = max(0.0, min((float(det["x_center"]) + float(det["width"]) / 2) * w, w))
-                            y1 = max(0.0, min((float(det["y_center"]) + float(det["height"]) / 2) * h, h))
-                            bx = min(x0, x1)
-                            by = min(y0, y1)
-                            bw = max(0.0, abs(x1 - x0))
-                            bh = max(0.0, abs(y1 - y0))
-                            if bw <= 0 or bh <= 0:
-                                continue
-                            cat_id = label_to_index.get(str(det.get("label", "object")), 0) + 1
-                            annotations_json.append(
-                                {
-                                    "id": next_ann_id,
-                                    "image_id": img_id,
-                                    "category_id": cat_id,
-                                    "bbox": [bx, by, bw, bh],
-                                    "area": float(bw * bh),
-                                    "iscrowd": 0,
-                                }
-                            )
-                            next_ann_id += 1
-                        except Exception:
-                            continue
-
-            categories = [{"id": idx + 1, "name": name} for idx, name in enumerate(class_list)]
-            instances = {"images": images_json, "annotations": annotations_json, "categories": categories}
-            zf.writestr("annotations/instances.json", json.dumps(instances, indent=2))
-        else:  # caption
-            entries: list[str] = []
-            need_inference = any(name not in precomputed_captions for name in image_blobs)
-            infer = (
-                _build_backend(
-                    provider=provider,
-                    model=model,
-                    api_key=api_key,
-                    base_url=base_url,
-                    station_endpoint=station_endpoint,
+        def _caption_blob(name: str, blob: bytes) -> str:
+            with NamedTemporaryFile(delete=False, suffix=Path(name).suffix or ".jpg") as tmp:
+                tmp.write(blob)
+                tmp_path = Path(tmp.name)
+            try:
+                _, cap = infer.caption(
+                    str(tmp_path),
+                    length=caption_length or "short",
+                    prompt=caption_prompt or None,
                 )
-                if need_inference
-                else None
-            )
-            for name, blob in image_blobs.items():
-                if name in precomputed_captions:
-                    cap = precomputed_captions[name]
-                else:
-                    assert infer is not None
-                    try:
-                        with NamedTemporaryFile(delete=False, suffix=Path(name).suffix or ".jpg") as tmp:
-                            tmp.write(blob)
-                            tmp_path = Path(tmp.name)
-                        try:
-                            _, cap = infer.caption(
-                                str(tmp_path),
-                                length=caption_length or "short",
-                                prompt=caption_prompt or None,
-                            )
-                        finally:
-                            tmp_path.unlink(missing_ok=True)
-                    except Exception:
-                        cap = ""
-                entry = json.dumps({"image": name, "caption": cap}, ensure_ascii=False)
-                entries.append(entry)
-            zf.writestr("annotations/captions.jsonl", "\n".join(entries))
+                return cap
+            except Exception:
+                return ""
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
-        # common classes file (skip for caption)
-        if export_format != "caption":
-            zf.writestr("classes.txt", "\n".join(class_list))
+        caption_fn = _caption_blob
 
-    buf.seek(0)
+    zip_bytes = await run_in_threadpool(
+        lambda: build_dataset_zip(
+            export_format=export_format,
+            image_blobs=image_blobs,
+            image_sizes=image_sizes,
+            ann_map=ann_map,
+            class_list=class_list,
+            precomputed_captions=precomputed_captions,
+            val_split=val_split,
+            seed=seed,
+            caption_fn=caption_fn,
+        )
+    )
+
     return Response(
-        content=buf.getvalue(),
+        content=zip_bytes,
         media_type="application/zip",
         headers={"Content-Disposition": "attachment; filename=dataset.zip"},
     )
@@ -494,12 +451,10 @@ _fallback_dist = (Path(__file__).resolve().parents[3] / "ui" / "dist").resolve()
 
 
 def _select_static_root() -> Path | None:
-    # Prefer packaged static if it contains an index.html
     if _pkg_static.is_dir():
         pkg_index = Path(os.fspath(_pkg_static)) / "index.html"
         if pkg_index.exists():
             return Path(os.fspath(_pkg_static))
-    # Fallback to local ui/dist for development
     if _fallback_dist.is_dir() and (_fallback_dist / "index.html").exists():
         return _fallback_dist
     return None
@@ -513,11 +468,19 @@ if _static_root and _static_root.exists():
         StaticFiles(directory=str(_static_root / "assets")),
         name="assets",
     )
-    app.mount(
-        "/favicon.ico",
-        StaticFiles(directory=str(_static_root)),
-        name="fav",
-    )
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    if _static_root and _static_root.exists():
+        fav = _static_root / "favicon.ico"
+        if fav.exists():
+            return FileResponse(fav)
+        assets_dir = _static_root / "assets"
+        if assets_dir.is_dir():
+            for svg in sorted(assets_dir.glob("moonlabellogo*.svg")):
+                return FileResponse(svg, media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Not Found")
 
 
 @app.get("/{full_path:path}")

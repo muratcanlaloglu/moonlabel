@@ -6,12 +6,16 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 from PIL import Image
+
+from .utils import load_image_normalized
 
 
 PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
@@ -25,7 +29,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "openai": {
         "display_name": "OpenAI",
-        "default_model": "gpt-4o-mini",
+        "default_model": "",
         "default_base_url": "https://api.openai.com/v1",
         "api_key_envs": ["OPENAI_API_KEY"],
         "requires_api_key": True,
@@ -33,7 +37,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "gemini": {
         "display_name": "Google Gemini",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "",
         "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
         "api_key_envs": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "requires_api_key": True,
@@ -41,7 +45,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "anthropic": {
         "display_name": "Anthropic Claude",
-        "default_model": "claude-sonnet-4-20250514",
+        "default_model": "",
         "default_base_url": "https://api.anthropic.com/v1",
         "api_key_envs": ["ANTHROPIC_API_KEY"],
         "requires_api_key": True,
@@ -49,7 +53,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "ollama": {
         "display_name": "Ollama (Local)",
-        "default_model": "qwen2.5vl",
+        "default_model": "",
         "default_base_url": "http://localhost:11434/v1",
         "api_key_envs": ["OLLAMA_API_KEY"],
         "requires_api_key": False,
@@ -57,7 +61,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "openrouter": {
         "display_name": "OpenRouter",
-        "default_model": "google/gemini-2.5-flash",
+        "default_model": "",
         "default_base_url": "https://openrouter.ai/api/v1",
         "api_key_envs": ["OPENROUTER_API_KEY"],
         "requires_api_key": True,
@@ -449,39 +453,79 @@ class _APIError(RuntimeError):
         self.message = message
 
 
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    if not headers:
+        return None
+    val = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not val:
+        return None
+    try:
+        seconds = float(str(val).strip())
+        return max(0.0, min(seconds, 60.0))
+    except ValueError:
+        return None
+
+
 def _http_post_json(
     url: str,
     payload: Dict[str, Any],
     headers: Dict[str, str],
     timeout: float = 120.0,
+    *,
+    max_retries: int = 3,
+    retry_backoff: float = 1.5,
 ) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
-    req = urllib_request.Request(url, data=data, headers=req_headers, method="POST")
-    try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw)
-    except urllib_error.HTTPError as exc:
-        body = ""
+    attempts = max(0, int(max_retries)) + 1
+
+    for attempt in range(attempts):
+        req = urllib_request.Request(url, data=data, headers=req_headers, method="POST")
         try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        detail = body
-        try:
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
-                err_obj = parsed.get("error")
-                if isinstance(err_obj, dict) and err_obj.get("message"):
-                    detail = str(err_obj["message"])
-                elif parsed.get("message"):
-                    detail = str(parsed["message"])
-        except Exception:
-            pass
-        raise _APIError(exc.code, f"HTTP {exc.code} from {url}: {detail or exc.reason}") from exc
-    except urllib_error.URLError as exc:
-        raise RuntimeError(f"Failed to connect to {url}: {exc.reason}") from exc
+            with urllib_request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw)
+        except urllib_error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            detail = body
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    err_obj = parsed.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        detail = str(err_obj["message"])
+                    elif parsed.get("message"):
+                        detail = str(parsed["message"])
+            except Exception:
+                pass
+
+            if exc.code in _RETRYABLE_STATUS_CODES and attempt < attempts - 1:
+                retry_after = _parse_retry_after(exc.headers)
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else retry_backoff * (2 ** attempt) + random.uniform(0.0, 0.25)
+                )
+                time.sleep(delay)
+                continue
+
+            raise _APIError(exc.code, f"HTTP {exc.code} from {url}: {detail or exc.reason}") from exc
+        except (urllib_error.URLError, TimeoutError) as exc:
+            if attempt < attempts - 1:
+                delay = retry_backoff * (2 ** attempt) + random.uniform(0.0, 0.25)
+                time.sleep(delay)
+                continue
+            reason = getattr(exc, "reason", str(exc))
+            raise RuntimeError(f"Failed to connect to {url}: {reason}") from exc
+
+    raise RuntimeError(f"Request to {url} failed after {attempts} attempts.")
 
 
 def _resolve_api_key(provider: str, api_key: Optional[str]) -> Optional[str]:
@@ -511,6 +555,8 @@ class _BaseMultimodalLLMBackend(VisionBackend):
         timeout: float = 120.0,
         max_image_size: Optional[int] = 1536,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.5,
     ):
         self.provider = provider
         self.model = model
@@ -521,6 +567,8 @@ class _BaseMultimodalLLMBackend(VisionBackend):
         self.timeout = timeout
         self.max_image_size = max_image_size
         self.extra_headers = dict(extra_headers or {})
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
 
     @abstractmethod
     def _generate(
@@ -541,8 +589,7 @@ class _BaseMultimodalLLMBackend(VisionBackend):
         *,
         prompt: Optional[str] = None,
     ) -> Tuple[Image.Image, List[Dict[str, Any]]]:
-        with Image.open(image_path) as im:
-            image = im.copy()
+        image = load_image_normalized(image_path)
         image_b64, mime_type = _encode_image(image, max_size=self.max_image_size)
         object_list = _normalize_object_list(objects)
         system_prompt, user_prompt = _build_detection_prompts(
@@ -573,8 +620,7 @@ class _BaseMultimodalLLMBackend(VisionBackend):
         *,
         prompt: Optional[str] = None,
     ) -> Tuple[Image.Image, str]:
-        with Image.open(image_path) as im:
-            image = im.copy()
+        image = load_image_normalized(image_path)
         image_b64, mime_type = _encode_image(image, max_size=self.max_image_size)
         system_prompt, user_prompt = _build_caption_prompts(length=length, custom_prompt=prompt)
         raw_text = self._generate(
@@ -609,11 +655,15 @@ class OpenAICompatibleBackend(_BaseMultimodalLLMBackend):
         timeout: float = 120.0,
         max_image_size: Optional[int] = 1536,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.5,
     ):
         meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai-compatible"])
-        resolved_model = (model or "").strip() or str(meta.get("default_model") or "")
+        resolved_model = (model or "").strip()
         if not resolved_model:
-            raise ValueError(f"A model name is required for provider '{provider}'.")
+            raise ValueError(
+                f"A model name is required for provider '{provider}'. Pass model='<model_id>'."
+            )
 
         resolved_url = (base_url or "").strip() or str(meta.get("default_base_url") or "")
         if not resolved_url:
@@ -641,6 +691,8 @@ class OpenAICompatibleBackend(_BaseMultimodalLLMBackend):
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
 
     def _endpoint(self) -> str:
@@ -688,7 +740,14 @@ class OpenAICompatibleBackend(_BaseMultimodalLLMBackend):
         # (e.g., reasoning models requiring max_completion_tokens or rejecting temperature/response_format)
         for _ in range(3):
             try:
-                data = _http_post_json(url, payload, headers, timeout=self.timeout)
+                data = _http_post_json(
+                    url,
+                    payload,
+                    headers,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    retry_backoff=self.retry_backoff,
+                )
                 break
             except _APIError as exc:
                 if exc.status_code != 400:
@@ -740,9 +799,15 @@ class AnthropicBackend(_BaseMultimodalLLMBackend):
         max_image_size: Optional[int] = 1536,
         extra_headers: Optional[Dict[str, str]] = None,
         anthropic_version: str = "2023-06-01",
+        max_retries: int = 3,
+        retry_backoff: float = 1.5,
     ):
         meta = PROVIDER_DEFAULTS["anthropic"]
-        resolved_model = (model or "").strip() or str(meta["default_model"])
+        resolved_model = (model or "").strip()
+        if not resolved_model:
+            raise ValueError(
+                "A model name is required for provider 'anthropic'. Pass model='<model_id>'."
+            )
         resolved_url = (base_url or "").strip() or str(meta["default_base_url"])
         resolved_key = _resolve_api_key("anthropic", api_key)
         if not resolved_key:
@@ -761,6 +826,8 @@ class AnthropicBackend(_BaseMultimodalLLMBackend):
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
 
     def _endpoint(self) -> str:
@@ -806,7 +873,14 @@ class AnthropicBackend(_BaseMultimodalLLMBackend):
                 }
             ],
         }
-        data = _http_post_json(url, payload, headers, timeout=self.timeout)
+        data = _http_post_json(
+            url,
+            payload,
+            headers,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            retry_backoff=self.retry_backoff,
+        )
         blocks = data.get("content") or []
         parts = [
             str(b.get("text", ""))
@@ -832,9 +906,15 @@ class GeminiBackend(_BaseMultimodalLLMBackend):
         timeout: float = 120.0,
         max_image_size: Optional[int] = 1536,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.5,
     ):
         meta = PROVIDER_DEFAULTS["gemini"]
-        resolved_model = (model or "").strip() or str(meta["default_model"])
+        resolved_model = (model or "").strip()
+        if not resolved_model:
+            raise ValueError(
+                "A model name is required for provider 'gemini'. Pass model='<model_id>'."
+            )
         resolved_url = (base_url or "").strip() or str(meta["default_base_url"])
         resolved_key = _resolve_api_key("gemini", api_key)
         if not resolved_key:
@@ -852,6 +932,8 @@ class GeminiBackend(_BaseMultimodalLLMBackend):
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
 
     def _endpoint(self) -> str:
@@ -900,7 +982,14 @@ class GeminiBackend(_BaseMultimodalLLMBackend):
             ],
             "generationConfig": gen_config,
         }
-        data = _http_post_json(url, payload, headers, timeout=self.timeout)
+        data = _http_post_json(
+            url,
+            payload,
+            headers,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            retry_backoff=self.retry_backoff,
+        )
         candidates = data.get("candidates") or []
         if not candidates:
             return ""
@@ -959,6 +1048,8 @@ def create_backend(
     timeout: float = 120.0,
     max_image_size: Optional[int] = 1536,
     extra_headers: Optional[Dict[str, str]] = None,
+    max_retries: int = 3,
+    retry_backoff: float = 1.5,
 ) -> VisionBackend:
     """Create a configured VisionBackend for Moondream or any supported Multimodal LLM."""
     resolved = resolve_provider(provider=provider, model=model, base_url=base_url)
@@ -978,6 +1069,8 @@ def create_backend(
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
 
     if resolved == "gemini":
@@ -990,6 +1083,8 @@ def create_backend(
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
 
     # openai, ollama, openrouter, openai-compatible
@@ -1003,6 +1098,8 @@ def create_backend(
         timeout=timeout,
         max_image_size=max_image_size,
         extra_headers=extra_headers,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
     )
 
 
@@ -1028,6 +1125,8 @@ class MultimodalInference(VisionBackend):
         timeout: float = 120.0,
         max_image_size: Optional[int] = 1536,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.5,
     ):
         self.backend = create_backend(
             provider=provider,
@@ -1040,6 +1139,8 @@ class MultimodalInference(VisionBackend):
             timeout=timeout,
             max_image_size=max_image_size,
             extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
         self.provider = self.backend.provider
         self.supports_multi_object_detect = self.backend.supports_multi_object_detect

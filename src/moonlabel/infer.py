@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -13,6 +14,7 @@ from .backends import (
     VisionBackend,
     create_backend,
 )
+from .utils import load_image_normalized
 
 """Inference utilities for MoonLabel.
 
@@ -25,36 +27,54 @@ OpenAI-compatible APIs).
 
 
 _HF_MODEL = None
+_DEFAULT_HF_REVISION = "2025-06-21"
+
+
+def _import_moondream():
+    try:
+        import moondream as md  # type: ignore
+
+        return md
+    except ImportError as exc:
+        raise RuntimeError(
+            "Moondream Cloud/Station requires the optional 'moondream' package. "
+            'Install it with: pip install "moonlabel[moondream]"'
+        ) from exc
 
 
 class MoonDreamInference(VisionBackend):
     """Unified inference interface for Moondream detection and captioning.
 
     Parameters:
-    - api_key: API key for the hosted (cloud) Moondream service.
+    - api_key: API key for the hosted (cloud) Moondream service (or MOONDREAM_API_KEY env).
     - station_endpoint: URL for a local Station endpoint.
+    - revision: Optional Hugging Face checkpoint revision for local mode.
 
-    If neither is provided, a local Hugging Face model is loaded lazily
-    (once per process) for on-device inference.
+    If neither `api_key` nor `station_endpoint` is provided, a local Hugging Face
+    model is loaded lazily (once per process) for on-device inference.
     """
 
     provider = "moondream"
     supports_multi_object_detect = False
 
-    # In practice this can be a cloud client, a Station client, or an HF model
     model: Any
     source: Literal["cloud", "station", "local"]
 
-    def __init__(self, api_key: Optional[str] = None, station_endpoint: Optional[str] = None):
-        if api_key and api_key.strip():
-            import moondream as md
-
-            self.model = md.vl(api_key=api_key)
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        station_endpoint: Optional[str] = None,
+        *,
+        revision: Optional[str] = None,
+    ):
+        resolved_key = (api_key or "").strip() or os.getenv("MOONDREAM_API_KEY", "").strip()
+        if resolved_key:
+            md = _import_moondream()
+            self.model = md.vl(api_key=resolved_key)
             self.source = "cloud"
         elif station_endpoint and station_endpoint.strip():
-            import moondream as md
-
-            self.model = md.vl(endpoint=station_endpoint)
+            md = _import_moondream()
+            self.model = md.vl(endpoint=station_endpoint.strip())
             self.source = "station"
         else:
             global _HF_MODEL
@@ -62,10 +82,10 @@ class MoonDreamInference(VisionBackend):
                 try:
                     from transformers import AutoModelForCausalLM  # type: ignore
                     import torch  # type: ignore
-                    import os
-                except Exception as exc:  # ImportError or others
+                except Exception as exc:
                     raise RuntimeError(
-                        "Local inference requires optional dependencies. Install with 'pip install \"moonlabel[local]\"' or provide api_key/station_endpoint."
+                        "Local inference requires optional dependencies. "
+                        'Install with \'pip install "moonlabel[local]"\' or provide api_key/station_endpoint.'
                     ) from exc
 
                 env_device = os.getenv("MOONDREAM_DEVICE", "").lower()
@@ -80,10 +100,15 @@ class MoonDreamInference(VisionBackend):
                         device_target = "cpu"
 
                 device_map_arg = {"": device_target} if device_target != "cpu" else None
+                hf_revision = (
+                    (revision or "").strip()
+                    or os.getenv("MOONDREAM_REVISION", "").strip()
+                    or _DEFAULT_HF_REVISION
+                )
 
                 _HF_MODEL = AutoModelForCausalLM.from_pretrained(
                     "vikhyatk/moondream2",
-                    revision="2025-06-21",
+                    revision=hf_revision,
                     trust_remote_code=True,
                     device_map=device_map_arg,
                 )
@@ -97,18 +122,7 @@ class MoonDreamInference(VisionBackend):
         *,
         prompt: Optional[str] = None,
     ) -> Tuple[Image.Image, List[Dict[str, Any]]]:
-        """Run detection on an image file for the given object prompt.
-
-        Parameters:
-        - image_path: Path to the image on disk.
-        - objects: Object name (or sequence of object names) used as prompt.
-
-        Returns:
-        - A tuple of `(image, detections)`, where `image` is the loaded
-          `PIL.Image.Image`, and `detections` is a list of dictionaries
-          as returned by the underlying model.
-        """
-        image = Image.open(image_path)
+        image = load_image_normalized(image_path)
         query_obj = objects if isinstance(objects, str) else ", ".join(str(o) for o in objects)
         result = self.model.detect(image, query_obj)
         detections = result.get("objects", [])
@@ -121,12 +135,7 @@ class MoonDreamInference(VisionBackend):
         *,
         prompt: Optional[str] = None,
     ) -> Tuple[Image.Image, str]:
-        """Generate a caption for an image.
-
-        If `prompt` is provided and supported by the Moondream model, uses
-        visual QA (`query`); otherwise calls `caption(image, length=length)`.
-        """
-        image = Image.open(image_path)
+        image = load_image_normalized(image_path)
         if prompt and prompt.strip() and hasattr(self.model, "query"):
             result = self.model.query(image, prompt.strip())
             cap = result.get("answer", "") if isinstance(result, dict) else result

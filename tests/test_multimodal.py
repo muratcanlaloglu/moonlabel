@@ -120,7 +120,7 @@ class TestMultimodalBackendsHTTP(unittest.TestCase):
     def test_openai_detect_and_caption(self):
         captured = []
 
-        def fake_post(url, payload, headers, timeout=120.0):
+        def fake_post(url, payload, headers, timeout=120.0, **kwargs):
             captured.append((url, payload, headers))
             if payload.get("response_format"):
                 return {
@@ -157,7 +157,7 @@ class TestMultimodalBackendsHTTP(unittest.TestCase):
     def test_openai_retries_on_max_completion_tokens(self):
         calls = []
 
-        def fake_post(url, payload, headers, timeout=120.0):
+        def fake_post(url, payload, headers, timeout=120.0, **kwargs):
             calls.append(dict(payload))
             if "max_tokens" in payload:
                 raise _APIError(400, "Unsupported parameter: 'max_tokens' is not supported; use 'max_completion_tokens'")
@@ -174,7 +174,7 @@ class TestMultimodalBackendsHTTP(unittest.TestCase):
     def test_gemini_detect_skips_thought_parts(self):
         captured = []
 
-        def fake_post(url, payload, headers, timeout=120.0):
+        def fake_post(url, payload, headers, timeout=120.0, **kwargs):
             captured.append((url, payload, headers))
             return {
                 "candidates": [
@@ -206,7 +206,7 @@ class TestMultimodalBackendsHTTP(unittest.TestCase):
     def test_anthropic_detect_and_caption(self):
         captured = []
 
-        def fake_post(url, payload, headers, timeout=120.0):
+        def fake_post(url, payload, headers, timeout=120.0, **kwargs):
             captured.append((url, payload, headers))
             return {
                 "content": [

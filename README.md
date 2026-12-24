@@ -35,38 +35,71 @@ Supported backends:
 ## Features
 
 * 🤖 **Multimodal LLM support** — OpenAI, Google Gemini, and Anthropic APIs, plus Ollama, OpenRouter, and any OpenAI-compatible vision API.
-* 📦 **Library + UI** — `moonlabel` package with an optional web UI.
-* 🌐 **FastAPI server** — Served by a single `moonlabel-ui` command.
-* ⚛️ **Modern frontend** — React, TypeScript, TailwindCSS, Vite.
-* 🖼️ **Object detection** — Single-pass multi-class detection with Multimodal LLMs, plus Moondream Cloud / Station / Local HF.
-* 📝 **Image caption datasets** — Export captions as `captions.jsonl` alongside images, with length presets or custom prompts.
+* 📦 **Library + CLI + Web UI** — Python API, `moonlabel` terminal CLI, and an interactive web UI with inline bounding-box editing and dataset import.
+* 🚀 **Resilient batch pipeline** — EXIF orientation normalization, automatic HTTP 429/5xx retries, parallel `--workers`, `--resume`, and `--split` (train/val/test).
+* 🖼️ **Object detection** — Export YOLO (`data.yaml` + `labels/`), COCO (`instances.json`), or Pascal VOC (`.xml`).
+* 📝 **Image caption datasets** — Export editable captions as `captions.jsonl` alongside images, with length presets or custom prompts.
 * ⚡ **GPU-accelerated & offline** — Local Ollama, vLLM, Moondream Station, and Hugging Face modes run fully offline.
 
 
 ## Install
 
-- Library only (Multimodal LLMs + Moondream Cloud/Station):
+- Core library (Multimodal LLMs — ultra-lightweight: only Pillow & tqdm):
 ```bash
 pip install moonlabel
 ```
-- Library + UI server:
+- Library + Web UI:
 ```bash
 pip install "moonlabel[ui]"
 ```
-- Local Moondream (Hugging Face) extras:
+- Moondream Cloud / Station support:
+```bash
+pip install "moonlabel[moondream]"
+```
+- Local Moondream (Hugging Face) offline inference:
 ```bash
 pip install "moonlabel[local]"
 ```
-- Both UI and local Hugging Face inference:
+- Everything (Web UI + Moondream):
 ```bash
-pip install "moonlabel[ui,local]"
+pip install "moonlabel[all]"
 ```
 
 ## Quick Start (UI)
 
 ```bash
 pip install "moonlabel[ui]"
-moonlabel-ui    # opens http://localhost:8342
+moonlabel ui    # opens http://localhost:8342 (or: moonlabel-ui)
+```
+
+Review and edit an existing dataset locally in the UI (Human-in-the-Loop):
+```bash
+moonlabel ui --dataset ./moonlabel_out_dataset
+```
+Or click **Import ZIP** in the header to load any YOLO, COCO, Pascal VOC, or Caption `.zip` archive directly in the browser.
+
+## Quick Start (CLI)
+
+```bash
+# Object detection with parallel workers, resume, and 80/20 train/val split
+moonlabel detect ./images \
+  --objects person,car \
+  --provider gemini \
+  --model MODEL_ID \
+  --format yolo \
+  --workers 4 \
+  --split 0.8,0.2 \
+  --resume \
+  -o ./out_dataset
+
+# Image captioning
+moonlabel caption ./images \
+  --length normal \
+  --provider openai \
+  --model MODEL_ID \
+  --workers 4 \
+  --resume \
+  -o ./out_captions
 ```
 
 Choose a provider in **Settings**:
@@ -134,17 +167,26 @@ create_dataset("/path/to/images", objects=["bottle"])  # no key needed
 By default `create_dataset` exports YOLO. Choose formats via `export_format`:
 
 ```python
-# YOLO (default)
-create_dataset("/path/to/images", objects=["person"], export_format="yolo", provider="gemini")
+# YOLO (default — writes data.yaml, classes.txt, and optional train/val split)
+create_dataset(
+    "/path/to/images",
+    objects=["person"],
+    export_format="yolo",
+    provider="gemini",
+    model="MODEL_ID",
+    workers=4,
+    split=(0.8, 0.2),
+    skip_existing=True,
+)
 
 # COCO
-create_dataset("/path/to/images", objects=["person", "car"], export_format="coco", provider="openai")
+create_dataset("/path/to/images", objects=["person", "car"], export_format="coco", provider="openai", model="MODEL_ID")
 
 # Pascal VOC
-create_dataset("/path/to/images", objects=["cat", "dog"], export_format="voc", provider="anthropic")
+create_dataset("/path/to/images", objects=["cat", "dog"], export_format="voc", provider="anthropic", model="MODEL_ID")
 
 # Image Captioning (short | normal | long)
-create_dataset("/path/to/images", export_format="caption", caption_length="normal", provider="openai")
+create_dataset("/path/to/images", export_format="caption", caption_length="normal", provider="openai", model="MODEL_ID")
 
 # Image Captioning with a custom prompt
 create_dataset(
@@ -152,11 +194,12 @@ create_dataset(
     export_format="caption",
     caption_prompt="Describe the product and any visible surface defects in one sentence.",
     provider="gemini",
+    model="MODEL_ID",
 )
 ```
 
 Output layouts:
-- YOLO: `images/`, `labels/`, `classes.txt`
+- YOLO: `images/`, `labels/`, `data.yaml`, `classes.txt` (with `train/` & `val/` subdirs when `split` is set)
 - COCO: `images/`, `annotations/instances.json`, `classes.txt`
 - VOC: `images/`, `annotations/*.xml`, `classes.txt`
 - Caption: `images/`, `annotations/captions.jsonl`
